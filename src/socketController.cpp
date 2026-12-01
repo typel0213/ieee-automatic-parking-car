@@ -1,71 +1,77 @@
-// g++ socketController.cpp -o winserver -lws2_32
-// #include "stdafx.h"
+// g++ socketController.cpp -o socketController -lws2_32
 // NOTE: THE #include's CHANGE FROM WINDOWS --> RASPBERRY PI, AND THE ENTIRE
 // WINSOCK DLL SEARCHING IS NOT NEEDED
-#include <winsock2.h>
-#include <ws2tcpip.h>
-#include "iostream"
+// The original windows code is in unneeded code/winSocketController.cpp
+// === comment out everything in either windows or linux includes
+// ---- Windows #includes -----------
+// #include <winsock2.h>
+// #include <ws2tcpip.h>
+// #include "iostream"
+// #include <string>
+// #include <stdexcept>
+// ---- End of Windows #includes ----
+// ---- Linux and Raspberry Pi #includes ----
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <unistd.h>
+#include <cerrno>
+#include <cstring>
+#include <iostream>
 #include <string>
 #include <stdexcept>
+
 
 using namespace std;
 
 const int MSG_BUFFER_SIZE = 200;
 
 int main(int argc, char* argv[]) {
-    SOCKET serverSocket, acceptSocket;
+    int serverSocket = -1; // uninitialized socket
+    int acceptSocket = -1;
     int port = 5050;
-    WSADATA wsaData;
-    int wsaerr;
-    WORD wVersionRequested = MAKEWORD(2, 2);
-    wsaerr = WSAStartup(wVersionRequested, &wsaData);
-    if(wsaerr != 0) {
-        cout<<"The Winsock dll was not found"<<endl;
-        return 0;
-    }
-    else {
-        cout<<"The Winsock dll was found"<<endl;
-        cout<<"The status: "<<wsaData.szSystemStatus<<endl;
-    }
 
-    serverSocket = INVALID_SOCKET;
-    serverSocket = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if(serverSocket == INVALID_SOCKET) {
-        cout<<"Error at socket(): "<< WSAGetLastError() << endl;
-        WSACleanup();
+
+    serverSocket = socket(AF_INET, SOCK_STREAM, 0); // IPPROTO_TCP in windows
+    if(serverSocket < 0) {
+        cout<<"Error at socket(): "<< strerror(errno) << endl;
+        // WSACleanup(); // no linux equivalent i guess
         return 0;
     }
     else {
         cout<<"Socket is okay"<<endl;
     }
 
-    sockaddr_in service;
+    sockaddr_in service{};
     service.sin_family = AF_INET;
-    InetPtonA(AF_INET, "127.0.0.1", &service.sin_addr.s_addr);
-    service.sin_port = htons(port);
-    
-    service.sin_port = htons(port);
-    if(bind(serverSocket, (SOCKADDR*)&service, sizeof(service)) == SOCKET_ERROR) {
-        cout<<"bind() failed: "<< WSAGetLastError() << endl;
-        closesocket(serverSocket);
-        WSACleanup();
+    if (inet_pton(AF_INET, "127.0.0.1", &service.sin_addr) <= 0) {
+        cout << "inet_pton() failed: " << strerror(errno) << endl;
+        close(serverSocket);
         return 0;
     }
-    else {
-        cout<<"bind okay"<<endl;
+    service.sin_port = htons(port);
+
+    if (bind(serverSocket, (sockaddr*)&service, sizeof(service)) < 0) {
+        cout << "bind() failed: " << strerror(errno) << endl;
+        close(serverSocket);
+        return 0;
+    } else {
+        cout << "bind okay" << endl;
     }
 
-    if(listen(serverSocket, 1) == SOCKET_ERROR) {
-        cout<<"listen(): Error listening on socket: "<< WSAGetLastError() << endl;
+    if(listen(serverSocket, 1) < 0) {
+        cout<<"listen(): Error listening on socket: "<< strerror(errno) << endl;
+        close(serverSocket);
+        return 0;
     }
     else {
         cout<<"listen() is okay, waiting for accept()"<<endl;
     }
 
-    acceptSocket = accept(serverSocket, NULL, NULL);
-    if(acceptSocket == INVALID_SOCKET) {
-        cout<<"accept() failed: "<<WSAGetLastError()<<endl;
-        WSACleanup();
+    acceptSocket = accept(serverSocket, nullptr, nullptr);
+    if(acceptSocket < 0) {
+        cout<<"accept() failed: "<<strerror(errno)<<endl;
+        close(serverSocket);
         return -1;
     }
     cout<<"Accepted connection"<<endl;
@@ -119,7 +125,7 @@ int main(int argc, char* argv[]) {
             break;
         }
         else {
-            cout<<"recv() failed: "<< WSAGetLastError() <<endl;
+            cout<<"recv() failed: "<< strerror(errno) <<endl;
             break;
         }
 
@@ -146,10 +152,8 @@ int main(int argc, char* argv[]) {
 
 // ------------------ one time message code end --------------------------------
 
-    system("pause");
-    closesocket(serverSocket);
-    closesocket(acceptSocket);
-    WSACleanup();
+    close(serverSocket);
+    close(acceptSocket);
 
     return 0;
 }
