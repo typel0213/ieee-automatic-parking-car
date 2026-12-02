@@ -3,6 +3,7 @@
 #include "motorController.h"
 #include "parkingController.h"
 #include "navigationController.h"
+#include "socketController.h"
 #include "stateMachine.h"
 
 #include <iostream>
@@ -17,7 +18,7 @@ int main() {
         GPIOController gpio;
         motorController motor(gpio);
         gyroController gyro;
-        //socketController socket;
+        socketController socket;
         stateMachine state;
         parkingController parking(motor, gyro);
         navigationController navigation(motor, gyro);
@@ -27,27 +28,96 @@ int main() {
         float originalHead = gyro.getHeading();
         float parkingHead = 0.0f;
 
-        while(state.getState() != state::states::COMPLETE && state.getState() != state::states::ERROR) {
+        int pixel = 0;
+        int orientation = 0;
+
+        bool parkingStarted = false;
+        std::chrono::steady_clock::time_point parkingStartTime;
+
+        constexpr int PARKING_DURATION = 1500; // milliseconds
+
+        while(state.getState() != stateMachine::states::COMPLETE && state.getState() != stateMachine::states::ERROR) {
             StateCondition conditions;
             gyro.updateHeading();
             //Get cameraInfo
             //int pixel = pixeloffset from socket
             //int orientation = -1 or 1 from socket
             //Check for errors
-            state.updateState(conditions);
+            
+            socket.update();
+            CameraData cameraData = socket.getCameraData();
 
+            bool connected = socket.isConnected();
+            bool freshData = socket.hasFreshData();
+
+            auto currentState = state.getState();
+
+            
+            bool active = currentState != stateMachine::states::IDLE;
+            bool tracking = currentState == stateMachine::states::TRACK_LANE || currentState == stateMachine::states::TRACK_PARKING;
+
+            // Camera information
+            pixel = cameraData.pixelOffset;
+
+            // State conditions
+            conditions.systemReady = connected && freshData && cameraData.cameraReady && cameraData.laneDetected;
+
+            conditions.startRequested = cameraData.startRequested;
+
+            conditions.parkingDetected = cameraData.parkingDetected && cameraData.guidanceState == currentState;
+
+            conditions.turnPositionReached = cameraData.turnPositionReached && cameraData.guidanceState == currentState;
+
+            // Safety checks
+            conditions.systemError = active && !connected;
+            conditions.timedOut = active && !freshData;
+
+            if (tracking && cameraData.guidanceState == currentState && !cameraData.laneDetected) {
+                conditions.systemError = true;
+            }
+
+            // Save orientation before rotating
+            if (currentState == stateMachine::states::TRACK_PARKING && conditions.turnPositionReached) {
+
+                if (cameraData.orientation == 1 ||
+                    cameraData.orientation == -1) {
+
+                    orientation = cameraData.orientation;
+                }
+                else {
+                    conditions.systemError = true;
+                }
+            }
+
+            state.updateState(conditions);
+            
+            //Check state machine
             switch(state.getState()) {
-                case state::states::IDLE:
+                case stateMachine::states::IDLE:
                     motor.stop();
                     break;
-                case state::states::TRACK_LANE:
-                    navigation.realignCar(pixel, originalHead);
+                    //Track and stay within middle of lane
+                case stateMachine::states::TRACK_LANE:
+                    if(cameraData.guidanceState == stateMachine::states::TRACK_LANE && cameraData.laneDetected) {
+                        navigation.realignCar(pixel, originalHead);
+                    }
+                    else {
+                        motor.stop();
+                    }
                     break;
-                case state::states::TRACK_PARKING:
-                    navigation.realignCar(pixel, originalHead);
+                //Track for parking
+                case stateMachine::states::TRACK_PARKING:
+                    if(cameraData.guidanceState == stateMachine::states::TRACK_PARKING && cameraData.laneDetected) {
+                        navigation.realignCar(pixel, originalHead);
+                    }
+                    else {
+                        motor.stop();
+                    }
                     break;
-                case state::states::ROTATING: {
+                //Begin rotating when parking is aligned
+                case stateMachine::states::ROTATING: {
                     parkingController::rotation currentParking = parking.rotateToAngle(90 * orientation);
+
                     if(currentParking == parkingController::rotation::COMPLETE) {
                         conditions.rotationComplete = true;
                         state.updateState(conditions);
@@ -59,22 +129,49 @@ int main() {
                     }
                     break;
                 }
-                case state::states::PARKING_GUIDE:
-                    navigation.realignCar(pixel, parkingHead);
+                case stateMachine::states::PARKING_GUIDE: {
+                    if (!parkingStarted) {
+                        parkingStartTime = std::chrono::steady_clock::now();
+                        parkingStarted = true;
+                    }
+
+                    auto elapsed = std::chrono::duration_cast<
+                        std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - parkingStartTime
+                        ).count();
+
+                    if (elapsed >= PARKING_DURATION) {
+                        motor.stop();
+                        conditions.parkingComplete = true;
+                        state.updateState(conditions);
+                    }
+                    else {
+                        navigation.realignCar(0, parkingHead);
+                    }
                     break;
-                case state::states::COMPLETE:
+                }
+                case stateMachine::states::COMPLETE:
                     motor.stop();
                     break;
-                case state::states::ERROR:
+                case stateMachine::states::ERROR:
                     motor.stop();
                     break;
             }
+            socket.sendState(state.getState());
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
         }
         motor.stop();
+
+        if (state.getState() == stateMachine::states::ERROR) {
+            std::cerr << "System entered ERROR state\n";
+            return 1;
+        }
+
+        std::cout << "Parking completed successfully\n";
     }
     catch(const std::exception& e) {
-        
+        std::cerr << "System error: " << e.what() << '\n';
+        return -1;
     }
     return 0;
 }
