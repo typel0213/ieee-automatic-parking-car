@@ -24,8 +24,8 @@ class stateMachine {
             ERROR
         };
         void updateState(StateCondition drivingState);
-        state getState();
+        states getState();
     private:
-        state currentState = IDLE;
+        states currentState = states::IDLE;
 }
 #endif

@@ -9,7 +9,7 @@
 #include <cmath>
 
 parkingController::parkingController(motorController& motorControl, gyroController& gyroControl) 
-: motor(motorControl) : gyro(gyroControl){
+: motor(motorControl), gyro(gyroControl){
     
 }
 

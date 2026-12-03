@@ -8,15 +8,15 @@
 
 class parkingController {
     public:
-        explicit parkingController(motorController& motor, gyroController& gyro);
-        rotation rotateToAngle(float angle);
-
         enum class rotation {
             IDLE,
             RUNNING,
             COMPLETE,
             FAILED
         };
+
+        explicit parkingController(motorController& motor, gyroController& gyro);
+        rotation rotateToAngle(float angle);
     private:
         motorController& motor;
         gyroController& gyro;

@@ -69,7 +69,8 @@ int main() {
             conditions.turnPositionReached = cameraData.turnPositionReached && cameraData.guidanceState == currentState;
 
             // Safety checks
-            conditions.systemError = active && !connected;
+            conditions.systemError = active && (!connected || !cameraData.cameraReady);
+
             conditions.timedOut = active && !freshData;
 
             if (tracking && cameraData.guidanceState == currentState && !cameraData.laneDetected) {

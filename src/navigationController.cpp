@@ -10,7 +10,7 @@
 #include <algorithm>
 
 navigationController::navigationController(motorController& motorControl, gyroController& gyroControl) 
-: motor(motorControl) : gyro(gyroControl){
+: motor(motorControl), gyro(gyroControl){
 
 }
 
@@ -22,7 +22,7 @@ void navigationController::realignCar(int pixel, float desiredHeading) {
         return;
     }
 
-    correction = pixel * 0.2 + (desiredHeading - currentHeading) * 0.2;
+    correction = pixel * 0.2f + (currentHeading - desiredHeading) * 0.2f;
     if(abs(correction) > 15) {
         correction = std::clamp(correction,-15.0f,15.0f);
     }
