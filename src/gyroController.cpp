@@ -8,6 +8,7 @@
 #include <cstring>
 #include <thread>
 #include <chrono>
+#include <cstdint>
 
 #include "gyroController.h"
 

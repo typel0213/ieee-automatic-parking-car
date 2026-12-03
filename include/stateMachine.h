@@ -27,5 +27,5 @@ class stateMachine {
         states getState();
     private:
         states currentState = states::IDLE;
-}
+};
 #endif

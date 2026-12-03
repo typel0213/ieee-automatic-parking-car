@@ -1,6 +1,11 @@
 import cv2 as cv
 import numpy as np
 
+# constants
+MIN_LANE_PIXELS =  50 # filter out what counts as a lane -- guesswork, change this later when testing car
+SHOW_VIDEO = False # if displayFrame() displayed when car has no monitor, it crashes
+TURN_LINE_FRACTION = 0.7 # height at which car should start turning (ex 0.7 --> turn when lane bottom is 70% down the screen)
+
 #resize frames
 def resized(frame, scale):
     width = int(frame.shape[1]*scale)
@@ -204,6 +209,13 @@ def calculateError(frame, leftLane, rightLane):
 
     return error
 
+# used to detect parking spaces in maskParkingSpot, basically a blue threshold
+def blueMask(frame):
+    hsv = cv.cvtColor(frame, cv.COLOR_BGR2HSV)
+    lower = np.array([100, 120, 50])
+    upper = np.array([130, 255, 255])
+    return cv.inRange(hsv, lower, upper)
+
 #parking-space identification
 def maskParkingSpot(threshFrame, rightLane, offset=0):
     height, width = threshFrame.shape[:2]
@@ -214,7 +226,8 @@ def maskParkingSpot(threshFrame, rightLane, offset=0):
     bottomX = int((aR*(bottomY**2)) + (bR*(bottomY)) + cR)
     topX = int((aR*(topY**2)) + (bR*(topY)) + cR)
 
-    maskedPark = masking(threshFrame, ((bottomX+offset, bottomY)), ((topX+offset, topY)), ((width-1, bottomY)), ((width-1, topY)))
+    # maskedPark = masking(threshFrame, ((bottomX+offset, bottomY)), ((topX+offset, topY)), ((width-1, bottomY)), ((width-1, topY)))
+    maskedPark = masking(threshFrame, (bottomX+offset, bottomY), (topX+offset, topY), (width-1, topY), (width-1, bottomY))
     return maskedPark
 
 def detectParkingSpot(parkMaskedFrame):
@@ -252,68 +265,84 @@ def displayFrame(frame):
 # similar to main()'s error calculating, but standalone function that can take in just one frame rather than capturing video to do so
 # Returns error offset from frame input
 def getError(frame):
-    resized = resized(frame, 0.75)
-    gray = grayscale(resized)
-    withThresh = adaptiveThresholding(gray, ...)
+    resizedFrame = resized(frame, 0.75)
+    gray = grayscale(resizedFrame)
+    withThresh = adaptiveThresholding(gray, 31, 10, inv=True, gaus=True) 
+    # tydus' note: boxSize needs to be odd, bigger boxSize --> smoothes out noise, gaus=True --> center pixels are considered more than edge pixels
 
     #lane detection
     maskedLane = masking(withThresh, (0, 500), (300, 300), (1000, 300), (1100, 700))
     leftX, leftY, rightX, rightY = slidingWindows(maskedLane)
+    if len(leftX) < MIN_LANE_PIXELS or len(rightX) < MIN_LANE_PIXELS:
+        # before adding this, the next lines would crash if no lane detected
+        return None 
     leftLane, rightLane = fitLines(leftX, leftY, rightX, rightY) 
-    withLanes = drawLaneLines(resized, leftLane, rightLane)
-    error = calculateError(resized, leftLane, rightLane)
+    withLanes = drawLaneLines(resizedFrame, leftLane, rightLane)
+    error = calculateError(resizedFrame, leftLane, rightLane)
 
     #parking detection
-    maskedParking = maskParkingSpot(withThresh, rightLane)
+    blueThresh = blueMask(resizedFrame)
+    maskedParking = maskParkingSpot(blueThresh, rightLane)
     detected, boxes = detectParkingSpot(maskedParking)
     withLanesAndParking = drawParkingSpot(withLanes, detected, boxes)
 
-    #display results
-    displayFrame(withLanesAndParking)
-    print(error)
-    return error
+    # the turn position is reached when the spot's lowest edge reaches the chosen height
+    turnReached = False
+    if detected:
+        frameHeight = resizedFrame.shape[0]
+        lowestEdge = max(y + h for (x, y, w, h) in boxes)
+        turnReached = lowestEdge >= (frameHeight * TURN_LINE_FRACTION)
+
+    #display results if SHOW_VIDEO constant is set to true
+    if SHOW_VIDEO:
+        displayFrame(withLanesAndParking)
+    # print(error)
+    return error, detected, turnReached
 
 
 #main :)
-def main():
-    path = (r"path")#int arg (0,1,2,3) or a path to a vidoe file
-    video = readVideo(path) 
-    frameCount=0
+# def main():
+#     path = (r"path")#int arg (0,1,2,3) or a path to a vidoe file
+#     video = readVideo(path) 
+#     frameCount=0
 
-    while True:
-        isTrue, frame = video.read()
-        print("Frame captured:", isTrue)
+#     while True:
+#         isTrue, frame = video.read()
+#         print("Frame captured:", isTrue)
 
-        if not isTrue:
-            print("Video ended or frame could not be read!")
-            break
+#         if not isTrue:
+#             print("Video ended or frame could not be read!")
+#             break
 
-        frameCount = frameCount+1
-        if frameCount%3 != 0:
-            continue 
+#         frameCount = frameCount+1
+#         if frameCount%3 != 0:
+#             continue 
 
-        resized = resized(frame, 0.75)
-        gray = grayscale(resized)
-        withThresh = adaptiveThresholding(gray, ...)
+#         resized = resized(frame, 0.75)
+#         gray = grayscale(resized)
+#         withThresh = adaptiveThresholding(gray, ...)
 
-        #lane detection
-        maskedLane = masking(withThresh, (0, 500), (300, 300), (1000, 300), (1100, 700))
-        leftX, leftY, rightX, rightY = slidingWindows(maskedLane)
-        leftLane, rightLane = fitLines(leftX, leftY, rightX, rightY) 
-        withLanes = drawLaneLines(resized, leftLane, rightLane)
-        error = calculateError(resized, leftLane, rightLane)
+#         #lane detection
+#         maskedLane = masking(withThresh, (0, 500), (300, 300), (1000, 300), (1100, 700))
+#         leftX, leftY, rightX, rightY = slidingWindows(maskedLane)
+#         leftLane, rightLane = fitLines(leftX, leftY, rightX, rightY) 
+#         withLanes = drawLaneLines(resized, leftLane, rightLane)
+#         error = calculateError(resized, leftLane, rightLane)
 
-        #parking detection
-        maskedParking = maskParkingSpot(withThresh, rightLane)
-        detected, boxes = detectParkingSpot(maskedParking)
-        withLanesAndParking = drawParkingSpot(withLanes, detected, boxes)
+#         #parking detection
+#         maskedParking = maskParkingSpot(withThresh, rightLane)
+#         detected, boxes = detectParkingSpot(maskedParking)
+#         withLanesAndParking = drawParkingSpot(withLanes, detected, boxes)
 
-        #display results
-        displayFrame(withLanesAndParking)
-        print(error)
+#         #display results
+#         displayFrame(withLanesAndParking)
+#         print(error)
                 
-    video.release()
-    cv.destroyAllWindows()
+#     video.release()
+#     cv.destroyAllWindows()
 
-if __name__ == "__main__":
-    main()
+# if __name__ == "__main__":
+#     main()
+
+
+# we didn't need main anymore (it was just for testing)

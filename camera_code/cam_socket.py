@@ -2,9 +2,9 @@ import lane_and_parking_detection as cam
 import socket
 import cv2 as cv
 import time
-import threading
+# import threading
 
-# Global Variables
+# Constants
 HEADER = 64 # how long the first message sent must be
 PORT = 5050 # generic port
 SERVER = "insert raspberry pi ip address here"
@@ -23,7 +23,7 @@ Note: after double checking with claude, claude said:
 Use client = socket.create_connection(ADDR, timeout=2) inside of a while loop
 because it's more reliable in case connection issues occur
 """
-def connect(host, port):
+def connect():
     # open socket, start reciever thread
     while True:
         # client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -39,19 +39,27 @@ def connect(host, port):
             time.sleep(1)
 
 def detect_lane(frame):
-    offset = cam.getError(frame)
-    return offset, 0.0 # offset, angle
-    # (how far car is from lane center, angle between car head and lane)
-    # lane_and_parking_detection.py's main function can calculate offset 
-    # with slight modification
+    result = cam.getError(frame)
+    if result is None:
+        return None, None, False, False, False # for when lane stops being detected
+    offset, parkingDetected, turnReached = result
+    return offset, 0.0, True, parkingDetected, turnReached
+    # offset, angle, laneDetected, parkingDetected, turnReached
+    # (offset is how far car is from lane center)
 
-
+# TODO: update main to use all of the returned stuff from detect_lane()
 def main():
     client = connect()
     video = cv.VideoCapture(0) # assume 0 is camera
     while True:
         isTrue, frame = video.read()
+        if not isTrue:
+            time.sleep(0.01) # for performance reasons if video didn't load
+            continue
         offset, angle = detect_lane(frame)
+        if offset is None:
+            time.sleep(0.01)
+            continue
         message = f"{offset:.4f},{angle:.4f}\n" # might need to truncate if decimal
         # MIGHT NEED TO PUT THIS IN A TRY/EXCEPT IF THINGS BREAK
         try:
@@ -60,7 +68,6 @@ def main():
             # restarts in case sendall fails
             client.close()
             client = connect() 
-        # MIGHT NEED TO ADD time.sleep() SO THAT REPEAT MESSAGES DON'T GET SENT
 
 if __name__ == "__main__":
     main()
