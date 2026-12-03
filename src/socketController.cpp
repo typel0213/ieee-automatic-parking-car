@@ -1,159 +1,284 @@
-// g++ socketController.cpp -o socketController -lws2_32
-// NOTE: THE #include's CHANGE FROM WINDOWS --> RASPBERRY PI, AND THE ENTIRE
-// WINSOCK DLL SEARCHING IS NOT NEEDED
-// The original windows code is in unneeded code/winSocketController.cpp
-// === comment out everything in either windows or linux includes
-// ---- Windows #includes -----------
-// #include <winsock2.h>
-// #include <ws2tcpip.h>
-// #include "iostream"
-// #include <string>
-// #include <stdexcept>
-// ---- End of Windows #includes ----
-// ---- Linux and Raspberry Pi #includes ----
+// socketController.cpp
+// Updated version of the original file now in unneeded_code/oldLinuxSocketController.cpp
+// Changes: had to make it non-blocking so the car could do things while the
+// socket was still receiving messages from the camera's socket
+//
+// What this class does:
+//   - Opens a TCP server on port 5050 (the Python camera code connects to it)
+//   - Receives lines of text like "offset,angle\n" from cam_socket.py
+//   - Stores the newest values in a CameraData struct for main.cpp to read
+//   - Sends the current state machine state back to the camera computer
+// Class Description: Opens a server on port 5050 that receives messages from
+// the camera in the form of "offset,angle\n", and stores it in a struct for
+// main to use.
+//
+// IMPORTANT: update() never waits (it is "non-blocking"). main.cpp calls it
+// every 20 ms, so it must check for data and return right away.
+ 
+#include "socketController.h"
+ 
 #include <sys/socket.h>
 #include <netinet/in.h>
-#include <arpa/inet.h>
+#include <fcntl.h>
 #include <unistd.h>
+ 
 #include <cerrno>
+#include <cmath>
 #include <cstring>
-#include <iostream>
-#include <string>
 #include <stdexcept>
-
-
-using namespace std;
-
-const int MSG_BUFFER_SIZE = 200;
-
-int main(int argc, char* argv[]) {
-    int serverSocket = -1; // uninitialized socket
-    int acceptSocket = -1;
-    int port = 5050;
-
-
-    serverSocket = socket(AF_INET, SOCK_STREAM, 0); // IPPROTO_TCP in windows
+#include <string>
+#include <chrono>
+ 
+namespace {
+    // These variables are only visible inside this file.
+    // (socketController.h doesn't have room for them, so they live here.
+    //  This is fine because the program only ever makes ONE socketController.)
+    int serverSocket = -1;   // the socket that listens for the camera to connect
+    int clientSocket = -1;   // the socket for the connected camera
+    std::string streamBuffer; // leftover text that hasn't formed a full line yet
+ 
+    std::chrono::steady_clock::time_point lastDataTime; // when we last got good data
+ 
+    bool hasSentState = false;
+    stateMachine::states lastSentState = stateMachine::states::IDLE;
+ 
+    const int PORT = 5050;
+    const int MSG_BUFFER_SIZE = 200;
+    const int FRESH_DATA_TIMEOUT_MS = 500;  // data older than this is "not fresh"
+    const size_t MAX_BUFFER_SIZE = 1000;    // stops the buffer growing forever
+ 
+    // Makes a socket non-blocking so recv/accept return immediately
+    // instead of waiting for something to happen.
+    void setNonBlocking(int fd) {
+        int flags = fcntl(fd, F_GETFL, 0);
+        if(flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+            throw std::runtime_error(std::string("fcntl() failed: ") + strerror(errno));
+        }
+    }
+ 
+    // Turns a state into text so it can be sent over the socket
+    const char* stateToString(stateMachine::states state) {
+        switch(state) {
+            case stateMachine::states::IDLE:          return "IDLE";
+            case stateMachine::states::ROTATING:      return "ROTATING";
+            case stateMachine::states::TRACK_LANE:    return "TRACK_LANE";
+            case stateMachine::states::TRACK_PARKING: return "TRACK_PARKING";
+            case stateMachine::states::PARKING_GUIDE: return "PARKING_GUIDE";
+            case stateMachine::states::COMPLETE:      return "COMPLETE";
+            case stateMachine::states::ERROR:         return "ERROR";
+        }
+        return "UNKNOWN";
+    }
+ 
+    // Closes the camera connection and resets everything that came from it.
+    void dropClient(bool& connected, bool& receivedData, CameraData& cameraData) {
+        if(clientSocket >= 0) {
+            close(clientSocket);
+            clientSocket = -1;
+        }
+        streamBuffer.clear();
+        hasSentState = false;
+        connected = false;
+        receivedData = false;
+        cameraData = CameraData(); // back to all defaults (nothing detected)
+    }
+ 
+    // Reads one line in the format "offset,angle" and fills in cameraData.
+    // Returns true if the line was valid, false if it was malformed.
+    bool parseLine(const std::string& line, CameraData& cameraData) {
+        size_t commaPos = line.find(',');
+        if(commaPos == std::string::npos) {
+            return false; // no comma, wrong format
+        }
+ 
+        try {
+            double offset = std::stod(line.substr(0, commaPos));
+            double angle = std::stod(line.substr(commaPos + 1));
+            (void)angle; // CameraData has no angle field yet, so it is unused
+ 
+            if(!std::isfinite(offset)) {
+                return false; // rejects "nan" and "inf"
+            }
+ 
+            cameraData.pixelOffset = static_cast<int>(std::lround(offset));
+ 
+            // A valid message means the camera is running and sees the lane
+            cameraData.cameraReady = true;
+            cameraData.laneDetected = true;
+            return true;
+        }
+        catch(const std::exception&) {
+            return false; // stod could not turn the text into a number
+        }
+    }
+}
+ 
+socketController::socketController() {
+    // creates the actual socket (tcp)
+    serverSocket = socket(AF_INET, SOCK_STREAM, 0);
     if(serverSocket < 0) {
-        cout<<"Error at socket(): "<< strerror(errno) << endl;
-        // WSACleanup(); // no linux equivalent i guess
-        return 0;
+        throw std::runtime_error(std::string("socket() failed: ") + strerror(errno));
     }
-    else {
-        cout<<"Socket is okay"<<endl;
-    }
-
+ 
+    // Lets us restart the program right away without "address in use" errors
+    int yes = 1;
+    setsockopt(serverSocket, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+ 
+    // Listen on every network interface so the camera computer can reach the Pi.
+    // (127.0.0.1 would only allow connections from the Pi itself.)
     sockaddr_in service{};
     service.sin_family = AF_INET;
-    if (inet_pton(AF_INET, "127.0.0.1", &service.sin_addr) <= 0) {
-        cout << "inet_pton() failed: " << strerror(errno) << endl;
+    service.sin_addr.s_addr = htonl(INADDR_ANY);
+    service.sin_port = htons(PORT);
+ 
+    if(bind(serverSocket, (sockaddr*)&service, sizeof(service)) < 0) {
+        std::string message = std::string("bind() failed: ") + strerror(errno);
         close(serverSocket);
-        return 0;
+        serverSocket = -1;
+        throw std::runtime_error(message);
     }
-    service.sin_port = htons(port);
-
-    if (bind(serverSocket, (sockaddr*)&service, sizeof(service)) < 0) {
-        cout << "bind() failed: " << strerror(errno) << endl;
-        close(serverSocket);
-        return 0;
-    } else {
-        cout << "bind okay" << endl;
-    }
-
+ 
     if(listen(serverSocket, 1) < 0) {
-        cout<<"listen(): Error listening on socket: "<< strerror(errno) << endl;
+        std::string message = std::string("listen() failed: ") + strerror(errno);
         close(serverSocket);
-        return 0;
+        serverSocket = -1;
+        throw std::runtime_error(message);
     }
-    else {
-        cout<<"listen() is okay, waiting for accept()"<<endl;
+ 
+    // accept() will now return immediately instead of waiting for the camera
+    try {
+        setNonBlocking(serverSocket);
     }
-
-    acceptSocket = accept(serverSocket, nullptr, nullptr);
-    if(acceptSocket < 0) {
-        cout<<"accept() failed: "<<strerror(errno)<<endl;
+    catch(...) {
         close(serverSocket);
-        return -1;
+        serverSocket = -1;
+        throw;
     }
-    cout<<"Accepted connection"<<endl;
-
+}
+ 
+socketController::~socketController() {
+    if(clientSocket >= 0) {
+        close(clientSocket);
+        clientSocket = -1;
+    }
+    if(serverSocket >= 0) {
+        close(serverSocket);
+        serverSocket = -1;
+    }
+    streamBuffer.clear();
+}
+ 
+CameraData socketController::getCameraData() const {
+    return cameraData;
+}
+ 
+bool socketController::isConnected() const {
+    return connected;
+}
+ 
+bool socketController::hasFreshData() const {
+    if(!connected || !receivedData) {
+        return false;
+    }
+    auto age = std::chrono::steady_clock::now() - lastDataTime;
+    return age < std::chrono::milliseconds(FRESH_DATA_TIMEOUT_MS);
+}
+ 
+void socketController::update() {
+    // Step 1: if no camera is connected, check if one is trying to connect
+    if(!connected) {
+        int newClient = accept(serverSocket, nullptr, nullptr);
+        if(newClient < 0) {
+            return; // nobody is trying to connect right now, that's okay
+        }
+        try {
+            setNonBlocking(newClient);
+        }
+        catch(...) {
+            close(newClient);
+            return;
+        }
+        clientSocket = newClient;
+        connected = true;
+        receivedData = false;
+        streamBuffer.clear();
+    }
+ 
+    // Step 2: read everything the camera has sent since the last update()
     char receiveBuffer[MSG_BUFFER_SIZE];
-    string streamBuffer;
-
     while(true) {
-        // puts msg into receiveBuffer accepting a certain amount of characters at a time
-        int byteCount = recv(acceptSocket, receiveBuffer, MSG_BUFFER_SIZE - 1, 0);
+        ssize_t byteCount = recv(clientSocket, receiveBuffer, MSG_BUFFER_SIZE, 0);
+ 
         if(byteCount > 0) {
-            // if byteCount was a positive number (meaning receiveBuffer was added to)
-            receiveBuffer[byteCount] = '\0';
             streamBuffer.append(receiveBuffer, byteCount);
-            
-// --------------------- formatting received msg to doubles start -------------
-            size_t newlinePos;
-            while((newlinePos = streamBuffer.find('\n')) != string::npos) {
-                // newlinePos = position of \name
-                // for reference: string::npos is often what's returned when std functions fail
-                string line = streamBuffer.substr(0, newlinePos);
-                streamBuffer.erase(0, newlinePos + 1);
-                // line is equal to "offset,angle", and the streamBuffer gets
-                // rid of the text that became line
-
-                if(!(line.empty()) && line.back() == '\r') {
-                    // if line is not empty and the last char of line is '\r' (ASCII carriage return)
-                    line.pop_back(); // gets rid of the '\r' 
-                }
-
-                size_t commaPos = line.find(',');
-                if(commaPos != string::npos) {
-                    // if commaPos was found and not error value
-                    try { // needed help to understand C++ try/catch
-                        double offset = stod(line.substr(0, commaPos));
-                        double angle = stod(line.substr(commaPos + 1));
-                        printf("Offset: %f, Angle: %f\n", offset, angle);
-                    }
-                    catch(const exception&) {
-                        cout<<"Issue with message captured in line"<<endl;
-                    }
-                }
-                else {
-                    cout<<"Error with format of offset,angle sent by cam socket"<<endl;
-                }
-// ------------------------ formatting received msg to doubles end ------------
-            }
         }
         else if(byteCount == 0) {
-            cout<<"Client disconnected"<<endl;
-            break;
+            // The camera closed the connection
+            dropClient(connected, receivedData, cameraData);
+            return;
         }
         else {
-            cout<<"recv() failed: "<< strerror(errno) <<endl;
-            break;
+            if(errno == EAGAIN || errno == EWOULDBLOCK) {
+                break; // nothing more to read right now
+            }
+            if(errno == EINTR) {
+                continue; // interrupted, just try again
+            }
+            // Any other error means the connection is broken
+            dropClient(connected, receivedData, cameraData);
+            return;
         }
-
     }
-// ------------------ one time message code start -----------------------------
-    // int byteCount = recv(acceptSocket, receiveBuffer, 200, 0); // 200 elements, 0 flags
-    // if(byteCount < 0) {
-    //     printf("Client: error %ld.\n", WSAGetLastError());
-    //     return 0;
-    // }
-    // else {
-    //     printf("Received Data: %s \n", receiveBuffer);
-    // }
-
-    // char confirmation[200] = "Message Received";
-    // byteCount = send(acceptSocket, confirmation, 200, 0);
-    // if(byteCount > 0) {
-    //     printf("Message Sent to client %s.\n", byteCount);
-    // }
-    // else {
-    //     printf("not sent\n");
-    //     WSACleanup();
-    // }
-
-// ------------------ one time message code end --------------------------------
-
-    close(serverSocket);
-    close(acceptSocket);
-
-    return 0;
+ 
+    // Step 3: split the text into lines. Each line is one "offset,angle" message.
+    size_t newlinePos;
+    while((newlinePos = streamBuffer.find('\n')) != std::string::npos) {
+        std::string line = streamBuffer.substr(0, newlinePos);
+        streamBuffer.erase(0, newlinePos + 1);
+ 
+        // Remove '\r' if the sender used Windows-style line endings
+        if(!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+ 
+        if(parseLine(line, cameraData)) {
+            receivedData = true;
+            lastDataTime = std::chrono::steady_clock::now();
+        }
+        // Bad lines are ignored. If they keep coming, hasFreshData() turns
+        // false and main.cpp will handle the timeout.
+    }
+ 
+    // If the camera sends junk with no newline, don't let the buffer grow forever
+    if(streamBuffer.size() > MAX_BUFFER_SIZE) {
+        streamBuffer.clear();
+    }
 }
+ 
+void socketController::sendState(stateMachine::states state) {
+    if(!connected || clientSocket < 0) {
+        return;
+    }
+ 
+    // Only send when the state changes, so we don't flood the connection
+    if(hasSentState && state == lastSentState) {
+        return;
+    }
+ 
+    std::string message = std::string("STATE:") + stateToString(state) + "\n";
+ 
+    // MSG_NOSIGNAL stops the program from crashing if the camera disconnected
+    ssize_t result = send(clientSocket, message.c_str(), message.size(), MSG_NOSIGNAL);
+ 
+    if(result < 0) {
+        if(errno == EAGAIN || errno == EWOULDBLOCK) {
+            return; // buffer full, try again on the next call
+        }
+        dropClient(connected, receivedData, cameraData);
+        return;
+    }
+ 
+    lastSentState = state;
+    hasSentState = true;
+}
+ 
