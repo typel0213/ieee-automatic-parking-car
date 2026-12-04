@@ -45,7 +45,7 @@ namespace {
  
     const int PORT = 5050;
     const int MSG_BUFFER_SIZE = 200;
-    const int FRESH_DATA_TIMEOUT_MS = 500;  // data older than this is "not fresh"
+    const int FRESH_DATA_TIMEOUT_MS = 5000; // allow slow lane-vision frames
     const size_t MAX_BUFFER_SIZE = 1000;    // stops the buffer growing forever
  
     // Makes a socket non-blocking so recv/accept return immediately

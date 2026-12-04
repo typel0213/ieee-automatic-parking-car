@@ -212,9 +212,32 @@ def calculateError(frame, leftLane, rightLane):
 # used to detect parking spaces in maskParkingSpot, basically a blue threshold
 def blueMask(frame):
     hsv = cv.cvtColor(frame, cv.COLOR_BGR2HSV)
+
     lower = np.array([100, 120, 50])
     upper = np.array([130, 255, 255])
-    return cv.inRange(hsv, lower, upper)
+
+    mask = cv.inRange(hsv, lower, upper)
+
+    if SHOW_VIDEO:
+        cv.imshow("Parking Mask", mask)
+
+    return mask
+
+def blackMask(frame):
+    hsv = cv.cvtColor(frame, cv.COLOR_BGR2HSV)
+
+    lower = np.array([0, 0, 0])
+    upper = np.array([179, 255, 100])
+
+    mask = cv.inRange(hsv, lower, upper)
+
+    height, width = mask.shape[:2]
+    mask[:int(height * 0.58), :] = 0
+
+    if SHOW_VIDEO:
+        cv.imshow("Lane Mask", mask)
+
+    return mask
 
 #parking-space identification
 def maskParkingSpot(threshFrame, rightLane, offset=0):
@@ -265,23 +288,26 @@ def displayFrame(frame):
 # similar to main()'s error calculating, but standalone function that can take in just one frame rather than capturing video to do so
 # Returns error offset from frame input
 def getError(frame):
-    resizedFrame = resized(frame, 0.75)
-    gray = grayscale(resizedFrame)
-    withThresh = adaptiveThresholding(gray, 31, 10, inv=True, gaus=True) 
-    # tydus' note: boxSize needs to be odd, bigger boxSize --> smoothes out noise, gaus=True --> center pixels are considered more than edge pixels
+    maskedLane = blackMask(frame)
 
-    #lane detection
-    maskedLane = masking(withThresh, (0, 500), (300, 300), (1000, 300), (1100, 700))
     leftX, leftY, rightX, rightY = slidingWindows(maskedLane)
-    if len(leftX) < MIN_LANE_PIXELS or len(rightX) < MIN_LANE_PIXELS:
-        # before adding this, the next lines would crash if no lane detected
-        return None 
-    leftLane, rightLane = fitLines(leftX, leftY, rightX, rightY) 
-    withLanes = drawLaneLines(resizedFrame, leftLane, rightLane)
-    error = calculateError(resizedFrame, leftLane, rightLane)
+
+    print(f"Left pixels: {len(leftX)}, Right pixels: {len(rightX)}",
+        flush=True)
+
+    if len(leftX) < MIN_LANE_PIXELS:
+        print("FAILED: Left lane not detected", flush=True)
+        return None
+
+    if len(rightX) < MIN_LANE_PIXELS:
+        print("FAILED: Right lane not detected", flush=True)
+        return None
+    leftLane, rightLane =  fitLines(leftX, leftY, rightX, rightY) 
+    withLanes = drawLaneLines(frame, leftLane, rightLane)
+    error = calculateError(frame, leftLane, rightLane)
 
     #parking detection
-    blueThresh = blueMask(resizedFrame)
+    blueThresh = blueMask(frame)
     maskedParking = maskParkingSpot(blueThresh, rightLane)
     detected, boxes = detectParkingSpot(maskedParking)
     withLanesAndParking = drawParkingSpot(withLanes, detected, boxes)
@@ -289,7 +315,7 @@ def getError(frame):
     # the turn position is reached when the spot's lowest edge reaches the chosen height
     turnReached = False
     if detected:
-        frameHeight = resizedFrame.shape[0]
+        frameHeight = frame.shape[0]
         lowestEdge = max(y + h for (x, y, w, h) in boxes)
         turnReached = lowestEdge >= (frameHeight * TURN_LINE_FRACTION)
 

@@ -1,3 +1,4 @@
+from picamera2 import Picamera2
 import lane_and_parking_detection as cam
 import socket
 import cv2 as cv
@@ -7,7 +8,7 @@ import time
 # Constants
 HEADER = 64 # how long the first message sent must be
 PORT = 5050 # generic port
-SERVER = "insert raspberry pi ip address here"
+SERVER = "127.0.0.1"
 ADDR = (SERVER, PORT)
 FORMAT = 'utf-8'
 ORIENTATION = -1 # 90 degrees * -1 = -90 degrees = 90 degrees right 
@@ -42,29 +43,63 @@ def connect():
 def detect_lane(frame):
     result = cam.getError(frame)
     if result is None:
+        print("Lane not detected", flush=True)
         return 0.0, 0.0, False, False, False # for when lane stops being detected
     offset, parkingDetected, turnReached = result
+    print(
+        f"Offset: {offset}, Lane: True, "
+        f"Parking: {parkingDetected}, Turn: {turnReached}",
+        flush=True)
     return offset, 0.0, True, parkingDetected, turnReached
     # offset, angle, laneDetected, parkingDetected, turnReached
     # (offset is how far car is from lane center)
 
 def main():
-    client = connect()
-    video = cv.VideoCapture(0) # assume 0 is camera
-    while True:
-        isTrue, frame = video.read()
-        if not isTrue:
-            time.sleep(0.01) # for performance reasons if video didn't load
-            continue
-        offset, angle, laneDetected, parkingDetected, turnReached = detect_lane(frame)
-        message = f"{offset:.4f},{angle:.4f},{int(laneDetected)},{int(parkingDetected)},{int(turnReached)},{ORIENTATION}\n" 
-        # MIGHT NEED TO PUT THIS IN A TRY/EXCEPT IF THINGS BREAK
-        try:
-            client.sendall(message.encode()) # use sendall just in case send only sends part of the message
-        except (OSError):
-            # restarts in case sendall fails
+    client = None
+    video = Picamera2()
+
+    try:
+        config = video.create_video_configuration(
+            main={"size": (640, 480), "format": "RGB888"}
+        )
+
+        video.configure(config)
+        video.start()
+
+        time.sleep(1)
+
+        print("Camera initialized", flush=True)
+
+        client = connect()
+
+        print("Connected to C++ server", flush=True)
+        while True:
+            frame = video.capture_array()
+
+            offset, angle, laneDetected, parkingDetected, turnReached = detect_lane(frame)
+
+            message = (
+                f"{offset:.4f},{angle:.4f},"
+                f"{int(laneDetected)},{int(parkingDetected)},"
+                f"{int(turnReached)},{ORIENTATION}\n"
+            )
+
+            try:
+                client.sendall(message.encode(FORMAT))
+                print(f"Sent: {message.strip()}", flush=True)
+
+            except OSError:
+                client.close()
+                client = connect()
+
+    except KeyboardInterrupt:
+        print("\nStopping camera...", flush=True)
+
+    finally:
+        if client is not None:
             client.close()
-            client = connect() 
+        video.close()
+        print("Camera and socket closed", flush=True)
 
 if __name__ == "__main__":
     main()

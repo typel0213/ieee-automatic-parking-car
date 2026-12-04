@@ -33,6 +33,8 @@ int main() {
 
         int pixel = 0;
         int orientation = 0;
+        bool previousConnected = false;
+        bool previousFresh = false;
 
         bool parkingStarted = false;
         std::chrono::steady_clock::time_point parkingStartTime;
@@ -95,7 +97,16 @@ int main() {
                     conditions.systemError = true;
                 }
             }
+            
+            if (connected != previousConnected) {
+                std::cerr << (connected ? "Camera connected" : "Camera disconnected") << std::endl;
+                previousConnected = connected;
+            }
 
+            if (freshData != previousFresh) {
+                std::cerr << (freshData ? "Camera data fresh" : "Camera data not fresh") << std::endl;
+                previousFresh = freshData;
+            }
             state.updateState(conditions);
             
             //Check state machine
