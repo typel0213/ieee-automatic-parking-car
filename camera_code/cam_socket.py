@@ -42,13 +42,12 @@ def connect():
 def detect_lane(frame):
     result = cam.getError(frame)
     if result is None:
-        return None, None, False, False, False # for when lane stops being detected
+        return 0.0, 0.0, False, False, False # for when lane stops being detected
     offset, parkingDetected, turnReached = result
     return offset, 0.0, True, parkingDetected, turnReached
     # offset, angle, laneDetected, parkingDetected, turnReached
     # (offset is how far car is from lane center)
 
-# TODO: update main to use all of the returned stuff from detect_lane()
 def main():
     client = connect()
     video = cv.VideoCapture(0) # assume 0 is camera
@@ -58,10 +57,7 @@ def main():
             time.sleep(0.01) # for performance reasons if video didn't load
             continue
         offset, angle, laneDetected, parkingDetected, turnReached = detect_lane(frame)
-        if offset is None:
-            time.sleep(0.01)
-            continue
-        message = f"{offset:.4f},{angle:.4f},{int(laneDetected)},{int(parkingDetected)},{int(turnReached),{ORIENTATION}}\n" 
+        message = f"{offset:.4f},{angle:.4f},{int(laneDetected)},{int(parkingDetected)},{int(turnReached)},{ORIENTATION}\n" 
         # MIGHT NEED TO PUT THIS IN A TRY/EXCEPT IF THINGS BREAK
         try:
             client.sendall(message.encode()) # use sendall just in case send only sends part of the message

@@ -13,6 +13,9 @@
 #include <array>
 #include <cstddef>
 
+// 12/03/26 change: commented out the guidanceState conditions to see if it
+// works without needing to update the python socket to receive 
+
 int main() {
     try {
         GPIOController gpio;
@@ -64,16 +67,19 @@ int main() {
 
             conditions.startRequested = cameraData.startRequested;
 
-            conditions.parkingDetected = cameraData.parkingDetected && cameraData.guidanceState == currentState;
+            // conditions.parkingDetected = cameraData.parkingDetected && cameraData.guidanceState == currentState;
+            conditions.parkingDetected = cameraData.parkingDetected;
 
-            conditions.turnPositionReached = cameraData.turnPositionReached && cameraData.guidanceState == currentState;
+            // conditions.turnPositionReached = cameraData.turnPositionReached && cameraData.guidanceState == currentState;
+            conditions.turnPositionReached = cameraData.turnPositionReached;
 
             // Safety checks
             conditions.systemError = active && (!connected || !cameraData.cameraReady);
 
             conditions.timedOut = active && !freshData;
 
-            if (tracking && cameraData.guidanceState == currentState && !cameraData.laneDetected) {
+            // if (tracking && cameraData.guidanceState == currentState && !cameraData.laneDetected) {
+            if (tracking && !cameraData.laneDetected) {
                 conditions.systemError = true;
             }
 
@@ -99,7 +105,8 @@ int main() {
                     break;
                     //Track and stay within middle of lane
                 case stateMachine::states::TRACK_LANE:
-                    if(cameraData.guidanceState == stateMachine::states::TRACK_LANE && cameraData.laneDetected) {
+                    // if(cameraData.guidanceState == stateMachine::states::TRACK_LANE && cameraData.laneDetected) {
+                    if(cameraData.laneDetected) {
                         navigation.realignCar(pixel, originalHead);
                     }
                     else {
@@ -108,7 +115,8 @@ int main() {
                     break;
                 //Track for parking
                 case stateMachine::states::TRACK_PARKING:
-                    if(cameraData.guidanceState == stateMachine::states::TRACK_PARKING && cameraData.laneDetected) {
+                    // if(cameraData.guidanceState == stateMachine::states::TRACK_PARKING && cameraData.laneDetected) {
+                    if(cameraData.laneDetected) {
                         navigation.realignCar(pixel, originalHead);
                     }
                     else {
