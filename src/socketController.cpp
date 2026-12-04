@@ -28,6 +28,7 @@
 #include <stdexcept>
 #include <string>
 #include <chrono>
+#include <vector>
  
 namespace {
     // These variables are only visible inside this file.
@@ -83,32 +84,66 @@ namespace {
         cameraData = CameraData(); // back to all defaults (nothing detected)
     }
  
-    // Reads one line in the format "offset,angle" and fills in cameraData.
-    // Returns true if the line was valid, false if it was malformed.
+    // Reads one line in the format:
+    //   offset,angle,laneDetected,parkingDetected,turnReached,orientation
+    // Example: "12.5000,0.0000,1,0,0,-1"
+    // Returns true if the line was valid and cameraData was updated.
+    // Returns false if the line was malformed, and cameraData is left untouched.
     bool parseLine(const std::string& line, CameraData& cameraData) {
-        size_t commaPos = line.find(',');
-        if(commaPos == std::string::npos) {
-            return false; // no comma, wrong format
+        // Step 1: split the line into pieces at each comma
+        std::vector<std::string> fields;
+        size_t start = 0;
+        size_t commaPos;
+        while((commaPos = line.find(',', start)) != std::string::npos) {
+            fields.push_back(line.substr(start, commaPos - start));
+            start = commaPos + 1;
         }
- 
+        fields.push_back(line.substr(start)); // the last piece has no comma after it
+
+        // We expect exactly 6 pieces
+        if(fields.size() != 6) {
+            return false;
+        }
+
         try {
-            double offset = std::stod(line.substr(0, commaPos));
-            double angle = std::stod(line.substr(commaPos + 1));
-            (void)angle; // CameraData has no angle field yet, so it is unused
- 
-            if(!std::isfinite(offset)) {
+            // Step 2: turn the text pieces into numbers
+            double offset = std::stod(fields[0]);
+            double angle = std::stod(fields[1]);
+            int laneDetected = std::stoi(fields[2]);
+            int parkingDetected = std::stoi(fields[3]);
+            int turnReached = std::stoi(fields[4]);
+            int orientation = std::stoi(fields[5]);
+
+            // Step 3: check that the values make sense
+            if(!std::isfinite(offset) || !std::isfinite(angle)) {
                 return false; // rejects "nan" and "inf"
             }
- 
+            if((laneDetected != 0 && laneDetected != 1) ||
+               (parkingDetected != 0 && parkingDetected != 1) ||
+               (turnReached != 0 && turnReached != 1)) {
+                return false; // these three must be 0 or 1
+            }
+            if(orientation < -1 || orientation > 1) {
+                return false; // must be -1, 0, or 1
+            }
+
+            // Step 4: everything is valid, so save it
+            (void)angle; // CameraData has no angle field yet, so it is unused
             cameraData.pixelOffset = static_cast<int>(std::lround(offset));
- 
-            // A valid message means the camera is running and sees the lane
+            cameraData.laneDetected = (laneDetected == 1);
+            cameraData.parkingDetected = (parkingDetected == 1);
+            cameraData.turnPositionReached = (turnReached == 1);
+            cameraData.orientation = orientation;
+
+            // A valid message means the camera is running.
+            // The camera no longer sends a start request, so every valid
+            // message counts as one.
             cameraData.cameraReady = true;
-            cameraData.laneDetected = true;
+            cameraData.startRequested = true;
             return true;
         }
         catch(const std::exception&) {
-            return false; // stod could not turn the text into a number
+            return false; // stod or stoi could not turn the text into a number
         }
     }
 }

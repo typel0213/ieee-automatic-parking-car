@@ -10,6 +10,7 @@ PORT = 5050 # generic port
 SERVER = "insert raspberry pi ip address here"
 ADDR = (SERVER, PORT)
 FORMAT = 'utf-8'
+ORIENTATION = -1 # 90 degrees * -1 = -90 degrees = 90 degrees right 
 # DISCONNECT_MSG = "[CAM_DISCONNECT]"
 # INITIALIZE_MSG = "[CAM_INITIALIZED]"
 
@@ -56,11 +57,11 @@ def main():
         if not isTrue:
             time.sleep(0.01) # for performance reasons if video didn't load
             continue
-        offset, angle = detect_lane(frame)
+        offset, angle, laneDetected, parkingDetected, turnReached = detect_lane(frame)
         if offset is None:
             time.sleep(0.01)
             continue
-        message = f"{offset:.4f},{angle:.4f}\n" # might need to truncate if decimal
+        message = f"{offset:.4f},{angle:.4f},{int(laneDetected)},{int(parkingDetected)},{int(turnReached),{ORIENTATION}}\n" 
         # MIGHT NEED TO PUT THIS IN A TRY/EXCEPT IF THINGS BREAK
         try:
             client.sendall(message.encode()) # use sendall just in case send only sends part of the message
