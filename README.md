@@ -2,9 +2,9 @@
 
 A Raspberry Pi car follows green tape and parks in a bay marked by two blue stripes on the right. Python uses OpenCV to track the lane and sends steering and turn requests to a C++ controller over TCP port 5050.
 
-<video controls playsinline width="640" src="recordings/parking-20261223-233357/annotated.mp4">
-  <a href="recordings/parking-20261223-233357/annotated.mp4"><img src="recordings/parking-20261223-233357/annotated.webp" alt="The car follows the green lane, tracks the second blue stripe, turns right and parks" width="640"></a>
-</video>
+[![The car follows the green lane, tracks the second blue stripe, turns right and parks](recordings/parking-20261223-233357/annotated.webp)](recordings/parking-20261223-233357/annotated.mp4)
+
+<video controls playsinline preload="none" width="640" src="recordings/parking-20261223-233357/annotated.mp4"></video>
 
 [Download the annotated run (MP4, 17.5 seconds)](recordings/parking-20261223-233357/annotated.mp4?raw=true)
 
