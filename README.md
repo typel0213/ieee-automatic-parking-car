@@ -29,6 +29,16 @@ ctest --test-dir build --output-on-failure
 python3 -B -m unittest discover -s camera_code/tests
 ```
 
+## Live camera preview
+
+This branch includes a browser view of the raw camera, detected lines and parking state. To use it without connecting to the motor controller, run
+
+```sh
+python3 camera_code/cam_socket.py --preview-only
+```
+
+Open [the preview](http://127.0.0.1:8765/) on the Pi. For laptop access, add `--feed-host <Pi-IP>` and visit `http://<Pi-IP>:8765/` on the same trusted network. The feed has no authentication. Stop the preview with Ctrl+C before starting a drive.
+
 ## Run the car
 
 **The car moves as soon as the controller receives a valid lane.** Clear the track, keep the car still during gyro calibration and run each command in a separate terminal on the Pi.
@@ -43,4 +53,4 @@ python3 camera_code/cam_socket.py
 
 The demo used 30% drive power. [The controller](src/navigationController.cpp) defaults to 10%. Adjust [`pivot_row`](camera_code/settings.py) to change where the turn starts and [`PARKING_DURATION`](src/main.cpp) to change how long the car drives into the bay. Rebuild after C++ changes.
 
-The [live-camera-preview branch](https://github.com/typel0213/ieee-automatic-parking-car/tree/live-camera-preview) includes the browser feed and a motor-free preview mode.
+For a build without the HTTP server, use [main](https://github.com/typel0213/ieee-automatic-parking-car/tree/main).

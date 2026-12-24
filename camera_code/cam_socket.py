@@ -1,4 +1,4 @@
-"""Send Raspberry Pi camera guidance to the parking controller."""
+"""Run the Pi camera, live browser preview and parking controller connection."""
 
 import argparse
 import socket
@@ -6,15 +6,18 @@ import time
 
 if __package__:
     from . import lane_and_parking_detection as cam
+    from .live_feed import LiveFeed
     from .parking_approach import ParkingTracker
     from .settings import ApproachConfig, VisionConfig, load_settings
 else:  # Also support python3 camera_code/cam_socket.py on the Pi.
     import lane_and_parking_detection as cam
+    from live_feed import LiveFeed
     from parking_approach import ParkingTracker
     from settings import ApproachConfig, VisionConfig, load_settings
 
 
 ADDR = ("127.0.0.1", 5050)
+HTTP_PORT = 8765
 CAMERA_SIZE = (640, 360)  # Match the sensor aspect ratio and the steering pixel scale.
 SENSOR_SIZE = (2304, 1296)  # IMX708 full-width 2x2 binning. The 1536x864 mode crops.
 
@@ -177,6 +180,11 @@ def run_camera(camera, feed=None, *, preview_only, vision=VisionConfig(), approa
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--preview-only", action="store_true",
+                        help="Show both feeds without connecting to the motor controller")
+    parser.add_argument("--feed-host", default="127.0.0.1",
+                        help="Bind address for the preview (default: local access only)")
+    parser.add_argument("--feed-port", type=int, default=HTTP_PORT)
     parser.add_argument("--config", help="JSON overrides for vision and approach thresholds")
     parser.add_argument("--turn-line", type=float,
                         help="Override the green pivot row (blue row in single-stripe mode)")
@@ -189,10 +197,16 @@ def main():
     from picamera2 import Picamera2
 
     try:
-        with Picamera2() as camera:
+        with LiveFeed(args.feed_host, args.feed_port) as feed, Picamera2() as camera:
             start_camera(camera)
-            print("Motor control enabled. Waiting for the C++ server.", flush=True)
-            run_camera(camera, preview_only=False, vision=vision, approach=approach)
+
+            host = socket.gethostname() + ".local" if args.feed_host == "0.0.0.0" else args.feed_host
+            print(f"Camera and detection preview at http://{host}:{feed.port}/", flush=True)
+            if args.preview_only:
+                print("Preview only. Motor controller disconnected.", flush=True)
+            else:
+                print("Motor control enabled. Waiting for the C++ server.", flush=True)
+            run_camera(camera, feed, preview_only=args.preview_only, vision=vision, approach=approach)
     except KeyboardInterrupt:
         print("\nCamera stopped.")
 
