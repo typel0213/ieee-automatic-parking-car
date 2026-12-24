@@ -9,12 +9,12 @@ class GPIOController {
         GPIOController(const GPIOController&) = delete;
         GPIOController& operator=(const GPIOController&) = delete;
 
-        //Left Motor pins
+        // Driver channel A: right wheel
         static constexpr int AIN1 = 22;
         static constexpr int AIN2 = 23;
         static constexpr int PWMA = 18;
 
-        //Right Motor pins
+        // Driver channel B: left wheel
         static constexpr int BIN1 = 5;
         static constexpr int BIN2 = 12;
         static constexpr int PWMB = 19;

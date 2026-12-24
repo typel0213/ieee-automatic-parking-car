@@ -24,25 +24,25 @@ void motorController::setMotors(float left, float right) {
         throw std::invalid_argument("Invalid motor speed");
     }
     try {
-        // Implementation to set motor speeds
-        left = std::clamp(left, -100.0f, 100.0f);
-        right = std::clamp(right, -100.0f, 100.0f);
+        // On this car the right wheel is wired to A and the left to B.
+        const float channelA = std::clamp(right, -100.0f, 100.0f);
+        const float channelB = std::clamp(left, -100.0f, 100.0f);
 
         gpio.setPin(GPIOController::STBY, false);
 
         gpio.setPWM(GPIOController::PWMA, 0.0f);
         gpio.setPWM(GPIOController::PWMB, 0.0f);
 
-        gpio.setPin(GPIOController::AIN1, left > 0);
-        gpio.setPin(GPIOController::AIN2, left < 0);
+        gpio.setPin(GPIOController::AIN1, channelA > 0);
+        gpio.setPin(GPIOController::AIN2, channelA < 0);
 
-        gpio.setPin(GPIOController::BIN1, right > 0);
-        gpio.setPin(GPIOController::BIN2, right < 0);
+        gpio.setPin(GPIOController::BIN1, channelB > 0);
+        gpio.setPin(GPIOController::BIN2, channelB < 0);
 
-        gpio.setPWM(GPIOController::PWMA, std::abs(left));
-        gpio.setPWM(GPIOController::PWMB, std::abs(right));
+        gpio.setPWM(GPIOController::PWMA, std::abs(channelA));
+        gpio.setPWM(GPIOController::PWMB, std::abs(channelB));
 
-        if(left != 0.0f || right != 0.0f) {
+        if(channelA != 0.0f || channelB != 0.0f) {
             gpio.setPin(GPIOController::STBY, true);
         }
     }

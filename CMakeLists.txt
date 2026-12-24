@@ -27,3 +27,15 @@ target_link_libraries(parkingCar PRIVATE
     PkgConfig::GPIOD
     Threads::Threads
 )
+
+include(CTest)
+if(BUILD_TESTING)
+    add_executable(controllerTests
+        tests/controllerTests.cpp
+        src/socketController.cpp
+        src/stateMachine.cpp
+    )
+    target_include_directories(controllerTests PRIVATE include)
+    add_test(NAME parkingControllerProtocol COMMAND controllerTests)
+    set_tests_properties(parkingControllerProtocol PROPERTIES TIMEOUT 5)
+endif()

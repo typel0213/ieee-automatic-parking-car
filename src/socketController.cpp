@@ -1,19 +1,5 @@
-// socketController.cpp
-// Updated version of the original file now in unneeded_code/oldLinuxSocketController.cpp
-// Changes: had to make it non-blocking so the car could do things while the
-// socket was still receiving messages from the camera's socket
-//
-// What this class does:
-//   - Opens a TCP server on port 5050 (the Python camera code connects to it)
-//   - Receives lines of text like "offset,angle\n" from cam_socket.py
-//   - Stores the newest values in a CameraData struct for main.cpp to read
-//   - Sends the current state machine state back to the camera computer
-// Class Description: Opens a server on port 5050 that receives messages from
-// the camera in the form of "offset,angle\n", and stores it in a struct for
-// main to use.
-//
-// IMPORTANT: update() never waits (it is "non-blocking"). main.cpp calls it
-// every 20 ms, so it must check for data and return right away.
+// Non-blocking guidance socket. Keep the newest complete frame, except that
+// an explicit STOP must survive every subsequent frame until the car exits.
  
 #include "socketController.h"
  
@@ -43,9 +29,7 @@ namespace {
     bool hasSentState = false;
     stateMachine::states lastSentState = stateMachine::states::IDLE;
  
-    const int PORT = 5050;
     const int MSG_BUFFER_SIZE = 200;
-    const int FRESH_DATA_TIMEOUT_MS = 5000; // allow slow lane-vision frames
     const size_t MAX_BUFFER_SIZE = 1000;    // stops the buffer growing forever
  
     // Makes a socket non-blocking so recv/accept return immediately
@@ -85,10 +69,10 @@ namespace {
     }
  
     // Reads one line in the format:
-    //   offset,angle,laneDetected,parkingDetected,turnReached,orientation
+    //   offset,angle,laneDetected,parkingConfirmed,qualifiedTurn,orientation
     // Example: "12.5000,0.0000,1,0,0,-1"
     // Returns true if the line was valid and cameraData was updated.
-    // Returns false if the line was malformed, and cameraData is left untouched.
+    // Ignore malformed lines; contradictory turn commands latch a stop.
     bool parseLine(const std::string& line, CameraData& cameraData) {
         // Step 1: split the line into pieces at each comma
         std::vector<std::string> fields;
@@ -109,30 +93,33 @@ namespace {
             // Step 2: turn the text pieces into numbers
             double offset = std::stod(fields[0]);
             double angle = std::stod(fields[1]);
-            int laneDetected = std::stoi(fields[2]);
-            int parkingDetected = std::stoi(fields[3]);
-            int turnReached = std::stoi(fields[4]);
-            int orientation = std::stoi(fields[5]);
+            // Require exact flags. stoi("1?") would incorrectly authorize a turn.
+            for(size_t i = 2; i <= 4; ++i) {
+                if(fields[i] != "0" && fields[i] != "1") return false;
+            }
+            bool laneDetected = fields[2] == "1";
+            bool parkingConfirmed = fields[3] == "1";
+            bool turnReached = fields[4] == "1";
+            size_t orientationLength = 0;
+            int orientation = std::stoi(fields[5], &orientationLength);
 
             // Step 3: check that the values make sense
             if(!std::isfinite(offset) || !std::isfinite(angle)) {
                 return false; // rejects "nan" and "inf"
             }
-            if((laneDetected != 0 && laneDetected != 1) ||
-               (parkingDetected != 0 && parkingDetected != 1) ||
-               (turnReached != 0 && turnReached != 1)) {
-                return false; // these three must be 0 or 1
-            }
-            if(orientation < -1 || orientation > 1) {
-                return false; // must be -1, 0, or 1
+            if(orientationLength != fields[5].size() || orientation < -1 || orientation > 1 ||
+               (parkingConfirmed && orientation == 0) ||
+               (turnReached && (!parkingConfirmed || !laneDetected))) {
+                cameraData.stopRequested = true;
+                return false;
             }
 
             // Step 4: everything is valid, so save it
             (void)angle; // CameraData has no angle field yet, so it is unused
             cameraData.pixelOffset = static_cast<int>(std::lround(offset));
-            cameraData.laneDetected = (laneDetected == 1);
-            cameraData.parkingDetected = (parkingDetected == 1);
-            cameraData.turnPositionReached = (turnReached == 1);
+            cameraData.laneDetected = laneDetected;
+            cameraData.parkingConfirmed = parkingConfirmed;
+            cameraData.turnPositionReached = turnReached;
             cameraData.orientation = orientation;
 
             // A valid message means the camera is running.
@@ -148,7 +135,7 @@ namespace {
     }
 }
  
-socketController::socketController() {
+socketController::socketController(std::uint16_t port) {
     // creates the actual socket (tcp)
     serverSocket = socket(AF_INET, SOCK_STREAM, 0);
     if(serverSocket < 0) {
@@ -159,12 +146,11 @@ socketController::socketController() {
     int yes = 1;
     setsockopt(serverSocket, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
  
-    // Listen on every network interface so the camera computer can reach the Pi.
-    // (127.0.0.1 would only allow connections from the Pi itself.)
+    // Keep remote camera support. The ephemeral test listener is loopback only.
     sockaddr_in service{};
     service.sin_family = AF_INET;
-    service.sin_addr.s_addr = htonl(INADDR_ANY);
-    service.sin_port = htons(PORT);
+    service.sin_addr.s_addr = htonl(port == 0 ? INADDR_LOOPBACK : INADDR_ANY);
+    service.sin_port = htons(port);
  
     if(bind(serverSocket, (sockaddr*)&service, sizeof(service)) < 0) {
         std::string message = std::string("bind() failed: ") + strerror(errno);
@@ -201,6 +187,16 @@ socketController::~socketController() {
         serverSocket = -1;
     }
     streamBuffer.clear();
+    hasSentState = false;
+}
+
+std::uint16_t socketController::listeningPort() const {
+    sockaddr_in bound{};
+    socklen_t length = sizeof(bound);
+    if(getsockname(serverSocket, reinterpret_cast<sockaddr*>(&bound), &length) < 0) {
+        throw std::runtime_error("could not read camera socket port");
+    }
+    return ntohs(bound.sin_port);
 }
  
 CameraData socketController::getCameraData() const {
@@ -211,15 +207,17 @@ bool socketController::isConnected() const {
     return connected;
 }
  
-bool socketController::hasFreshData() const {
-    if(!connected || !receivedData) {
+bool socketController::hasFreshData(Clock::time_point now) const {
+    if(!connected || !receivedData || cameraData.stopRequested) {
         return false;
     }
-    auto age = std::chrono::steady_clock::now() - lastDataTime;
-    return age < std::chrono::milliseconds(FRESH_DATA_TIMEOUT_MS);
+    return now - lastDataTime < FRAME_TIMEOUT;
 }
  
-void socketController::update() {
+void socketController::update(Clock::time_point now) {
+    if(cameraData.stopRequested) {
+        return;
+    }
     // Step 1: if no camera is connected, check if one is trying to connect
     if(!connected) {
         int newClient = accept(serverSocket, nullptr, nullptr);
@@ -241,16 +239,22 @@ void socketController::update() {
  
     // Step 2: read everything the camera has sent since the last update()
     char receiveBuffer[MSG_BUFFER_SIZE];
+    bool closed = false;
     while(true) {
         ssize_t byteCount = recv(clientSocket, receiveBuffer, MSG_BUFFER_SIZE, 0);
  
         if(byteCount > 0) {
             streamBuffer.append(receiveBuffer, byteCount);
+            if(streamBuffer.size() > MAX_BUFFER_SIZE) {
+                // Excessive backlog is unsafe even if it includes a valid frame.
+                cameraData.stopRequested = true;
+                return;
+            }
         }
         else if(byteCount == 0) {
-            // The camera closed the connection
-            dropClient(connected, receivedData, cameraData);
-            return;
+            // Check for a final STOP even if the sender closed immediately.
+            closed = true;
+            break;
         }
         else {
             if(errno == EAGAIN || errno == EWOULDBLOCK) {
@@ -265,7 +269,7 @@ void socketController::update() {
         }
     }
  
-    // Step 3: split the text into lines. Each line is one "offset,angle" message.
+    // Step 3: STOP has priority over all the frames in this batch.
     size_t newlinePos;
     while((newlinePos = streamBuffer.find('\n')) != std::string::npos) {
         std::string line = streamBuffer.substr(0, newlinePos);
@@ -276,17 +280,22 @@ void socketController::update() {
             line.pop_back();
         }
  
+        if(line == "STOP") {
+            cameraData.stopRequested = true;
+            return;
+        }
         if(parseLine(line, cameraData)) {
             receivedData = true;
-            lastDataTime = std::chrono::steady_clock::now();
+            lastDataTime = now;
+        }
+        if(cameraData.stopRequested) {
+            return;
         }
         // Bad lines are ignored. If they keep coming, hasFreshData() turns
         // false and main.cpp will handle the timeout.
     }
- 
-    // If the camera sends junk with no newline, don't let the buffer grow forever
-    if(streamBuffer.size() > MAX_BUFFER_SIZE) {
-        streamBuffer.clear();
+    if(closed) {
+        dropClient(connected, receivedData, cameraData);
     }
 }
  
@@ -305,8 +314,8 @@ void socketController::sendState(stateMachine::states state) {
     // MSG_NOSIGNAL stops the program from crashing if the camera disconnected
     ssize_t result = send(clientSocket, message.c_str(), message.size(), MSG_NOSIGNAL);
  
-    if(result < 0) {
-        if(errno == EAGAIN || errno == EWOULDBLOCK) {
+    if(result != static_cast<ssize_t>(message.size())) {
+        if(result < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
             return; // buffer full, try again on the next call
         }
         dropClient(connected, receivedData, cameraData);
@@ -316,4 +325,3 @@ void socketController::sendState(stateMachine::states state) {
     lastSentState = state;
     hasSentState = true;
 }
- 
