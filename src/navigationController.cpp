@@ -15,17 +15,19 @@ navigationController::navigationController(motorController& motorControl, gyroCo
 }
 
 void navigationController::realignCar(int pixel, float desiredHeading) {
+    constexpr float steeringSpeed = 10.0f;
+    constexpr float maxCorrection = 5.0f;
+
     float currentHeading = gyro.getHeading();
 
     if(std::abs(pixel) < 10 && (std::abs(desiredHeading - currentHeading) < 3.0f)) {
-        motor.forward(30.0f);
+        motor.forward(steeringSpeed);
         return;
     }
 
-    correction = pixel * 0.2f + (currentHeading - desiredHeading) * 0.2f;
-    if(std::abs(correction) > 15) {
-        correction = std::clamp(correction,-15.0f,15.0f);
-    }
-    motor.steer(30.0f, correction);
+    float requestedCorrection =
+        pixel * 0.05f + (currentHeading - desiredHeading) * 0.2f;
+    float correction = std::clamp(requestedCorrection, -maxCorrection, maxCorrection);
+    motor.steer(steeringSpeed, correction);
     
 }

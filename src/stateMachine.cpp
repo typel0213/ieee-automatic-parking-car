@@ -1,6 +1,6 @@
 #include "stateMachine.h"
 
-void stateMachine::updateState(StateCondition drivingState) {
+void stateMachine::updateState(StateCondition drivingState, Clock::time_point now) {
     if(drivingState.systemError || drivingState.timedOut) {
         currentState = states::ERROR;
         return;
@@ -13,12 +13,33 @@ void stateMachine::updateState(StateCondition drivingState) {
             }
             break;
         case states::TRACK_LANE:
-            if(drivingState.parkingDetected) {
+            if(drivingState.turnPositionReached) {
+                approachFailure = "turn requested before entering the parking approach";
+                currentState = states::ERROR;
+            }
+            else if(drivingState.parkingConfirmed) {
+                if(drivingState.orientation != -1 && drivingState.orientation != 1) {
+                    approachFailure = "invalid parking orientation at confirmation";
+                    currentState = states::ERROR;
+                    break;
+                }
+                orientation = drivingState.orientation;
+                approachDeadline = now + APPROACH_TIMEOUT;
                 currentState = states::TRACK_PARKING;
             }
             break;
         case states::TRACK_PARKING:
-            if(drivingState.turnPositionReached) {
+            // Confirmation is remembered by vision; loss of the blue pixels
+            // alone must never clear it, restart this deadline, or cause a turn.
+            if(now >= approachDeadline) {
+                approachFailure = "parking approach timed out";
+                currentState = states::ERROR;
+            }
+            else if(!drivingState.parkingConfirmed || drivingState.orientation != orientation) {
+                approachFailure = "parking confirmation lost or orientation changed";
+                currentState = states::ERROR;
+            }
+            else if(drivingState.turnPositionReached) {
                 currentState = states::ROTATING;
             }
             break;

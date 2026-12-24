@@ -11,7 +11,6 @@ class navigationController {
     private:
         motorController& motor;
         gyroController& gyro;
-        float correction = 0.0f;
 };
 
 #endif

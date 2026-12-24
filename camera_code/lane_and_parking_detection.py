@@ -1,374 +1,266 @@
+"""Find green lane boundaries and blue parking tape in a full OpenCV BGR frame."""
+
+from dataclasses import dataclass
+from math import cos, hypot, sin
+
 import cv2 as cv
 import numpy as np
 
-# constants
-MIN_LANE_PIXELS =  50 # filter out what counts as a lane -- guesswork, change this later when testing car
-SHOW_VIDEO = False # if displayFrame() displayed when car has no monitor, it crashes
-TURN_LINE_FRACTION = 0.7 # height at which car should start turning (ex 0.7 --> turn when lane bottom is 70% down the screen)
+if __package__:
+    from .parking_approach import Marker
+    from .settings import ApproachConfig, VisionConfig
+else:
+    from parking_approach import Marker
+    from settings import ApproachConfig, VisionConfig
 
-#resize frames
-def resized(frame, scale):
-    width = int(frame.shape[1]*scale)
-    height = int(frame.shape[0]*scale)
-    dimensions = (width, height)
+TURN_LINE_FRACTION = ApproachConfig.turn_line
+MIN_CONTRAST = 0.14      # Fraction darker than the local floor under the same lighting.
 
-    return cv.resize(frame, dimensions, interpolation=cv.INTER_AREA)
 
-#drawing shapes
-def drawLine(frame, startPt, endPt, color=(0, 0, 255), thickness=2):
-    return cv.line(frame, startPt, endPt, color, thickness)
+@dataclass(frozen=True)
+class Boundary:
+    slope: float
+    intercept: float
+    top: int
+    bottom: int
 
-def drawRect(frame, corner1, corner3, color=(0, 0, 255), thickness=2):
-    return cv.rectangle(frame, corner1, corner3, color, thickness)
+    def x_at(self, y):
+        return self.slope * y + self.intercept
 
-#adding text
-def inputText(frame, text, originPt, fontFace=cv.FONT_HERSHEY_TRIPLEX, scale=1.0, color=(0, 0, 255)):
-    return cv.putText(frame, text, originPt, fontFace, scale, color)
 
-#colorspaces
-def grayscale(frame):
-    #cv.imshow("Grayscale Video", gray)
-    return cv.cvtColor(frame, cv.COLOR_BGR2GRAY)
+def _dark_stripes(frame, blue):
+    """Support the original dark track when neither green boundary is visible."""
+    width = frame.shape[1]
+    gray = cv.GaussianBlur(cv.cvtColor(frame, cv.COLOR_BGR2GRAY), (3, 3), 0)
+    floor = cv.blur(gray, (int(width * 0.16) | 1, 5))
+    dark = cv.compare(gray, cv.convertScaleAbs(floor, alpha=1 - MIN_CONTRAST), cv.CMP_LT)
+    # Glossy black tape turns bright in window reflections. A horizontal
+    # top-hat isolates those narrow highlights from broad areas of sunlight.
+    kernel = np.ones((1, int(width * 0.045) | 1), np.uint8)
+    highlights = cv.morphologyEx(gray, cv.MORPH_TOPHAT, kernel)
+    stripes = cv.bitwise_or(dark, cv.threshold(highlights, 12, 255, cv.THRESH_BINARY)[1])
+    stripes[blue > 0] = 0
+    return stripes
 
-def toRGB(frame):
-    #OpenCV takes BGR, so RGB colors will be inverted.
-    return cv.cvtColor(frame, cv.COLOR_BGR2RGB)
 
-#blur
-def averageBlur(frame, xKernel, yKernel):
-    return cv.blur(frame, (xKernel, yKernel)) 
+def _boundaries(stripes, cfg, *, from_contrast=False):
+    """Give a thick strip and a narrow strip one vote each per image row."""
+    height, width = stripes.shape
+    stripes = cv.medianBlur(stripes, 3)
 
-def gaussianBlur(frame, xKernel=5, yKernel=5, standardDeviationX=0, standardDeviationY=0, borderType=cv.BORDER_DEFAULT):
-    return cv.GaussianBlur(frame, (xKernel, yKernel), standardDeviationX, standardDeviationY, borderType) 
+    # A black border pairs every start with an end, including on a clipped row.
+    padded = cv.copyMakeBorder(stripes, 0, 0, 1, 1, cv.BORDER_CONSTANT)
+    rows, edges = np.nonzero(padded[:, 1:] != padded[:, :-1])
+    start, end = edges[::2], edges[1::2]
+    thickness = end - start
+    center = (start + end - 1) / 2
+    clipped = (start == 0) | (end == width)
+    if from_contrast:
+        # Without color, avoid mistaking frame edges and center seams for tape.
+        keep = (~clipped & (abs(center - width / 2) > width * 0.04)
+                & (thickness >= width * 0.004) & (thickness <= width * 0.135))
+    else:
+        # Close tape can be wide or partially outside the camera. Require
+        # enough visible color at the edge to reject thin image borders.
+        minimum = np.where(clipped, cfg.min_clipped_stripe, cfg.min_stripe) * width
+        keep = (thickness >= minimum) & (thickness <= width * cfg.max_stripe)
+    x = center[keep]
+    y = rows[::2][keep]
+    return _boundary(x, y, width, height, -1, cfg), _boundary(x, y, width, height, 1, cfg)
 
-#masking
-def masking(frame, P1, P2, P3, P4):
-    h, w = frame.shape[:2]
-    mask = np.zeros((h, w), dtype = 'uint8') 
-    keepVertices = np.array([[P1, P2, P3, P4]], dtype=np.int32)
-    mask = cv.fillPoly(mask, keepVertices, 255) 
-    masked_image = cv.bitwise_and(frame, frame, mask = mask)
-    return masked_image
 
-#threshold
-def simpleThresholding(grayFrame, thresh, inv=False):
-    if inv == True:
-        return cv.threshold(grayFrame, thresh, 255, cv.THRESH_BINARY_INV)[1]
-    return cv.threshold(grayFrame, thresh, 255, cv.THRESH_BINARY)[1]
-
-def adaptiveThresholding(grayFrame, boxSize, c, inv=False, gaus=False):
-    if inv==True:
-        if gaus==True:
-            return cv.adaptiveThreshold(grayFrame, 255, cv.ADAPTIVE_THRESH_GAUSSIAN_C, cv.THRESH_BINARY_INV, boxSize, c)
-        return cv.adaptiveThreshold(grayFrame, 255, cv.ADAPTIVE_THRESH_MEAN_C, cv.THRESH_BINARY_INV, boxSize, c)
-    if gaus==True:
-        return cv.adaptiveThreshold(grayFrame, 255, cv.ADAPTIVE_THRESH_GAUSSIAN_C, cv.THRESH_BINARY, boxSize, c)
-    return cv.adaptiveThreshold(grayFrame, 255, cv.ADAPTIVE_THRESH_MEAN_C, cv.THRESH_BINARY, boxSize, c)
-
-#contour geometry
-class Contour:
-    def __init__(self, contour):
-        self.contour = contour
-    def area(self):
-        return cv.contourArea(self.contour)
-    def perimeter(self, closed=True):
-        return cv.arcLength(self.contour, closed)
-    def boundRect(self):
-        return cv.boundingRect(self.contour)
-    def centroid(self):
-        M = cv.moments(self.contour)
-        if M["m00"] != 0:
-            cx = int(M["m10"] / M["m00"])
-            cy = int(M["m01"] / M["m00"])
-            return (cx, cy)
+def _boundary(x, y, width, height, side, cfg):
+    """Find a line across gaps, then refine x = slope*y + intercept on its inliers."""
+    # Each stripe center votes for only one side of the frame.
+    keep = (x - width / 2) * side > 0
+    x, y = x[keep], y[keep]
+    min_rows = max(3, round(height * cfg.min_rows))
+    if len(x) < min_rows or len(x) > cfg.max_points_per_row * height:
+        # A densely textured image can produce chance alignments everywhere.
         return None
-    def contourApprox(self, closed=True):
-        epsilon = 0.02*cv.arcLength(self.contour, closed)
-        return cv.approxPolyDP(self.contour, epsilon, closed)
-    def minAreaRect(self):
-        return cv.minAreaRect(self.contour)
-    def convexHull(self):
-        return cv.convexHull(self.contour)
-    def draw(self, frame, color=(0, 0, 255), thickness=2):
-        cv.drawContours(frame, [self.contour], -1, color, thickness)
-        return frame
 
-#contour detection
-def detectContours(cannyOrThreshFrame):
-    contours, hierarchy = cv.findContours(cannyOrThreshFrame, cv.RETR_LIST, cv.CHAIN_APPROX_NONE)
-    return contours
+    votes = np.zeros((height, width), np.uint8)
+    votes[y, x.astype(int)] = 255
+    lines = cv.HoughLines(votes, max(1, width * 0.005), np.pi / 360, round(height * cfg.hough_votes))
+    if lines is None:
+        return None
 
-#sliding windows - add check if boundary not detected?
-def slidingWindows(grayThreshMaskFrame, numberOfWindows = 10, margin = 50, minPixels = 20):
-    height, width = grayThreshMaskFrame.shape[:2]
-    windowHeight = height // numberOfWindows
-    
-    nonzero = grayThreshMaskFrame.nonzero() 
-    nonzeroY = np.array(nonzero[0])
-    nonzeroX = np.array(nonzero[1])
-    
-    bottomHalf = grayThreshMaskFrame[height//2: , : ]
-    histogram = np.sum(bottomHalf == 255, axis=0) 
-    midpoint = width//2
-    leftStart =  np.argmax(histogram[:midpoint]) 
-    rightStart =  np.argmax(histogram[midpoint:])+midpoint
-
-    leftIndices = [] 
-    rightIndices = []
-    yLow = height-windowHeight
-    yHigh = height
-    leftCurrent = leftStart
-    rightCurrent = rightStart
-
-    for i in range(numberOfWindows):
-        leftLeft = leftCurrent-margin
-        leftRight = leftCurrent+margin
-        rightLeft = rightCurrent-margin
-        rightRight = rightCurrent+margin
-
-        inLeftWindow = ((nonzeroX>=leftLeft) & (nonzeroX<leftRight)) & ((nonzeroY>=yLow) & (nonzeroY<yHigh))
-        leftPixelCount = 0
-        leftWindowIndices = []
-        for j in range(inLeftWindow.size):
-            if (inLeftWindow[j]==True):
-                leftIndices.append(j)
-                leftWindowIndices.append(j)
-                leftPixelCount = leftPixelCount+1
-        leftIsEnough = leftPixelCount>=minPixels
-        if (leftIsEnough):
-            leftCurrent = np.average(nonzeroX[leftWindowIndices])
-
-        inRightWindow = ((nonzeroX>=rightLeft) & (nonzeroX<rightRight)) & ((nonzeroY>=yLow) & (nonzeroY<yHigh))
-        rightPixelCount = 0
-        rightWindowIndices = []
-        for j in range(inRightWindow.size):
-            if (inRightWindow[j]==True):
-                rightIndices.append(j)
-                rightWindowIndices.append(j)
-                rightPixelCount = rightPixelCount+1
-        rightIsEnough = rightPixelCount>=minPixels
-        if (rightIsEnough):
-            rightCurrent = np.average(nonzeroX[rightWindowIndices])
-
-        yLow = yLow-windowHeight
-        yHigh = yHigh-windowHeight
-
-    leftX = nonzeroX[leftIndices]
-    leftY = nonzeroY[leftIndices]
-    rightX = nonzeroX[rightIndices]
-    rightY = nonzeroY[rightIndices]
-
-    return leftX, leftY, rightX, rightY
-
-#fit lines
-def fitLines(leftX, leftY, rightX, rightY):
-    leftLane = np.polyfit(leftY, leftX, 2)
-    rightLane = np.polyfit(rightY, rightX, 2)
-    return leftLane, rightLane
-
-#draw the lines
-def drawLaneLines(frame, leftLane, rightLane):
-    height, width = frame.shape[:2]
-    
-    aL, bL, cL = leftLane
-    aR, bR, cR = rightLane
-
-    leftPoints = []
-    rightPoints = []
-    
-    plotY = np.linspace(height-1, 0, 50)
-    
-    for y in plotY:
-        xSPLeft = (aL*(y**2)) + (bL*(y)) + cL
-        leftPoints.append((xSPLeft, y))
-        xSPRight = (aR*(y**2)) + (bR*(y)) + cR
-        rightPoints.append((xSPRight, y))
-
-    leftPoints = np.array(leftPoints, dtype=np.int32)
-    rightPoints = np.array(rightPoints, dtype=np.int32)
-
-    cv.polylines(frame, [leftPoints], False, (0, 0, 255), 2)
-    cv.polylines(frame, [rightPoints], False, (0, 0, 255), 2)
-
-    return frame
-
-def calculateError(frame, leftLane, rightLane):
-    height, width = frame.shape[:2]
-        
-    aL, bL, cL = leftLane
-    aR, bR, cR = rightLane
-
-    yAhead = int(height*0.75)
-    xAheadL = (aL*(yAhead**2)) + (bL*(yAhead)) + cL
-    xAheadR = (aR*(yAhead**2)) + (bR*(yAhead)) + cR
+    # Hough candidates are ordered by votes. Reject near-horizontal cross tape,
+    # isolated blobs, and stripes that slope away from the vanishing point.
+    best, best_score = None, 0
+    for rho, theta in lines[:8, 0]:
+        if abs(cos(theta)) < cfg.min_line_cos:
+            continue
+        slope = -sin(theta) / cos(theta)
+        if side * slope < -cfg.slope_tolerance:
+            continue
+        nearby = abs(x - (slope * y + rho / cos(theta))) < width * cfg.fit_radius
+        rows = y[nearby]
+        if np.unique(rows).size < min_rows:
+            continue
+        slope, intercept = np.polyfit(rows, x[nearby], 1)
+        # Require a continuous piece of tape close to the fit, even if the rest
+        # has gaps from glare or a parking entrance.
+        close = abs(x[nearby] - (slope * rows + intercept)) < width * cfg.inlier_radius
+        supported = np.unique(rows[close])
+        if len(supported) < min_rows or np.count_nonzero(close) < cfg.min_inliers * len(rows):
+            continue
+        breaks = np.flatnonzero(np.diff(supported) > 1) + 1
+        if max(np.diff(np.r_[0, breaks, len(supported)])) < height * cfg.min_continuous:
+            continue
+        top, bottom = int(supported[0]), int(supported[-1])
+        if len(supported) < cfg.min_coverage * (bottom - top):
+            continue
+        # Compare visible length, so a steep diagonal can beat a vertical seam.
+        score = len(supported) * hypot(1, slope)
+        if score > best_score:
+            best = Boundary(float(slope), float(intercept), top, bottom)
+            best_score = score
+    return best
 
 
-    cameraMid = width/2
-    laneMid = (xAheadR+xAheadL)/2
-    error = laneMid-cameraMid
-
-    return error
-
-# used to detect parking spaces in maskParkingSpot, basically a blue threshold
-def blueMask(frame):
-    hsv = cv.cvtColor(frame, cv.COLOR_BGR2HSV)
-
-    lower = np.array([100, 120, 50])
-    upper = np.array([130, 255, 255])
-
-    mask = cv.inRange(hsv, lower, upper)
-
-    if SHOW_VIDEO:
-        cv.imshow("Parking Mask", mask)
-
-    return mask
-
-def blackMask(frame):
-    hsv = cv.cvtColor(frame, cv.COLOR_BGR2HSV)
-
-    lower = np.array([0, 0, 0])
-    upper = np.array([179, 255, 100])
-
-    mask = cv.inRange(hsv, lower, upper)
-
-    height, width = mask.shape[:2]
-    mask[:int(height * 0.58), :] = 0
-
-    if SHOW_VIDEO:
-        cv.imshow("Lane Mask", mask)
-
-    return mask
-
-#parking-space identification
-def maskParkingSpot(threshFrame, rightLane, offset=0):
-    height, width = threshFrame.shape[:2]
-    aR, bR, cR = rightLane
-    
-    bottomY = height-1
-    topY = 0
-    bottomX = int((aR*(bottomY**2)) + (bR*(bottomY)) + cR)
-    topX = int((aR*(topY**2)) + (bR*(topY)) + cR)
-
-    # maskedPark = masking(threshFrame, ((bottomX+offset, bottomY)), ((topX+offset, topY)), ((width-1, bottomY)), ((width-1, topY)))
-    maskedPark = masking(threshFrame, (bottomX+offset, bottomY), (topX+offset, topY), (width-1, topY), (width-1, bottomY))
-    return maskedPark
-
-def detectParkingSpot(parkMaskedFrame):
-    detected = False
-    contours = detectContours(parkMaskedFrame)
+def _parking_boxes(blue, right, cfg):
+    """Mask the lane interior at each row, even where the boundary exits the view."""
+    height, width = blue.shape
+    bottom = height - 1
+    inside = np.array([(0, 0), (round(right.x_at(0)), 0),
+                       (round(right.x_at(bottom)), bottom), (0, bottom)], np.int32)
+    cv.fillConvexPoly(blue, inside, 0)
+    contours, _ = cv.findContours(blue, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE)
     boxes = []
     for contour in contours:
-        shape = Contour(contour)
-        area = shape.area()
-        x, y, w, h = shape.boundRect()
-        approx = shape.contourApprox()
-        if area > 400 and len(approx) >= 3:
-            detected = True
+        x, y, w, h = cv.boundingRect(contour)
+        area = cv.contourArea(contour) / (width * height)
+        # Distant parking tape looks like a long thin stripe before it gets close.
+        if area > cfg.blue_area or (area > cfg.thin_area and w > width * cfg.thin_width
+                                   and w > cfg.thin_aspect * h):
             boxes.append((x, y, w, h))
-    return detected, boxes
+    return boxes
 
-def drawParkingSpot(frame, detected, boxes):
-    if detected:
-        inputText(frame, "PARKING_SPOT_DETECTED", (50, 50))
-        for x, y, w, h in boxes:
-            drawRect(frame,  (x, y), (x+w, y+h))
-    return frame
 
-#read the video
-def readVideo(path):
-    capture = cv.VideoCapture(path)
-    print("Video opened:", capture.isOpened())
-    return capture
+def draw_status(image, text, color=(255, 255, 255)):
+    """Keep the status below the distant tape, without an opaque banner."""
+    y = image.shape[0] - 12
+    # OpenCV 5 changes letter spacing with stroke thickness. Offset the same
+    # thin text for the outline so it stays aligned across the whole label.
+    for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+        cv.putText(image, text, (10 + dx, y + dy), cv.FONT_HERSHEY_SIMPLEX,
+                   0.6, (20, 20, 20), 1, cv.LINE_AA)
+    cv.putText(image, text, (10, y), cv.FONT_HERSHEY_SIMPLEX, 0.6, color, 1, cv.LINE_AA)
 
-#display one frame
-def displayFrame(frame):
-    cv.imshow("Video", frame)
-    cv.waitKey(40)
 
-# similar to main()'s error calculating, but standalone function that can take in just one frame rather than capturing video to do so
-# Returns error offset from frame input
-def getError(frame):
-    maskedLane = blackMask(frame)
+def draw_overlay(frame, observation, turn_line, status, *, lane_ends=False, second=None):
+    image = frame.copy()
+    height, width = image.shape[:2]
+    left, right, target = observation.left, observation.right, observation.target
+    for line in (left, right):
+        if line is None:
+            continue
+        start = (round(line.x_at(line.top)), line.top)
+        end = (round(line.x_at(line.bottom)), line.bottom)
+        cv.line(image, start, end, (255, 90, 235), 3, cv.LINE_AA)
 
-    leftX, leftY, rightX, rightY = slidingWindows(maskedLane)
+    if target is None:
+        label = "Lane not detected"
+        if left is not None and right is None:
+            label = "Left line only"
+        elif right is not None and left is None:
+            label = "Right line only"
+        draw_status(image, f"{label}   {status}", (90, 100, 255))
+        return image
 
-    print(f"Left pixels: {len(leftX)}, Right pixels: {len(rightX)}",
-        flush=True)
+    row, offset = target
+    draw_status(image, f"Lane {offset:+.1f} px   {status}")
+    middle = (width // 2, row)
+    target = (round(width / 2 + offset), row)
+    cv.line(image, middle, target, (0, 220, 255), 2)
+    cv.drawMarker(image, middle, (255, 255, 255), cv.MARKER_CROSS, 18, 2)
+    cv.circle(image, target, 5, (0, 220, 255), -1)
+    for x, y, w, h in observation.boxes:
+        cv.rectangle(image, (x, y), (x + w - 1, y + h - 1), (255, 180, 25), 2)
 
-    if len(leftX) < MIN_LANE_PIXELS:
-        print("FAILED: Left lane not detected", flush=True)
+    turn_row = min(round(height * turn_line), height - 1)
+    if lane_ends:
+        cv.line(image, (width // 4, turn_row), (3 * width // 4, turn_row), (0, 150, 255), 2)
+        for line in (left, right):
+            if line.top > 0:
+                cv.circle(image, (round(line.x_at(line.top)), line.top), 4, (140, 255, 120), -1)
+        if second is not None:
+            point = round(width * second.x), round(height * second.row)
+            cv.circle(image, point, 6, (140, 255, 120), 2)
+            cv.putText(image, "2", (point[0] - 20, max(16, point[1])),
+                       cv.FONT_HERSHEY_SIMPLEX, .6, (140, 255, 120), 2, cv.LINE_AA)
+    else:
+        cv.line(image, (int(width * 0.75), turn_row), (width - 1, turn_row), (0, 150, 255), 2)
+    return image
+
+
+def _steering_target(left, right, width, height, cfg):
+    if left is None or right is None:
         return None
 
-    if len(rightX) < MIN_LANE_PIXELS:
-        print("FAILED: Right lane not detected", flush=True)
+    # Steer only where both stripes have support. Either may leave the frame
+    # early on a wide, close-up view of the track.
+    top = max(left.top, right.top)
+    bottom = min(left.bottom, right.bottom)
+    if bottom - top < height * cfg.min_overlap or left.slope > right.slope + cfg.convergence_tolerance:
         return None
-    leftLane, rightLane =  fitLines(leftX, leftY, rightX, rightY) 
-    withLanes = drawLaneLines(frame, leftLane, rightLane)
-    error = calculateError(frame, leftLane, rightLane)
+    row = min(max(round(height * cfg.lookahead), top), bottom)
+    x_left, x_right = left.x_at(row), right.x_at(row)
+    if not (0 <= x_left < width / 2 < x_right < width and x_right - x_left >= width * cfg.min_lane_width):
+        return None
 
-    #parking detection
-    blueThresh = blueMask(frame)
-    maskedParking = maskParkingSpot(blueThresh, rightLane)
-    detected, boxes = detectParkingSpot(maskedParking)
-    withLanesAndParking = drawParkingSpot(withLanes, detected, boxes)
-
-    # the turn position is reached when the spot's lowest edge reaches the chosen height
-    turnReached = False
-    if detected:
-        frameHeight = frame.shape[0]
-        lowestEdge = max(y + h for (x, y, w, h) in boxes)
-        turnReached = lowestEdge >= (frameHeight * TURN_LINE_FRACTION)
-
-    #display results if SHOW_VIDEO constant is set to true
-    if SHOW_VIDEO:
-        displayFrame(withLanesAndParking)
-    # print(error)
-    return error, detected, turnReached
+    return row, (x_left + x_right - width) / 2
 
 
-#main :)
-# def main():
-#     path = (r"path")#int arg (0,1,2,3) or a path to a vidoe file
-#     video = readVideo(path) 
-#     frameCount=0
-
-#     while True:
-#         isTrue, frame = video.read()
-#         print("Frame captured:", isTrue)
-
-#         if not isTrue:
-#             print("Video ended or frame could not be read!")
-#             break
-
-#         frameCount = frameCount+1
-#         if frameCount%3 != 0:
-#             continue 
-
-#         resized = resized(frame, 0.75)
-#         gray = grayscale(resized)
-#         withThresh = adaptiveThresholding(gray, ...)
-
-#         #lane detection
-#         maskedLane = masking(withThresh, (0, 500), (300, 300), (1000, 300), (1100, 700))
-#         leftX, leftY, rightX, rightY = slidingWindows(maskedLane)
-#         leftLane, rightLane = fitLines(leftX, leftY, rightX, rightY) 
-#         withLanes = drawLaneLines(resized, leftLane, rightLane)
-#         error = calculateError(resized, leftLane, rightLane)
-
-#         #parking detection
-#         maskedParking = maskParkingSpot(withThresh, rightLane)
-#         detected, boxes = detectParkingSpot(maskedParking)
-#         withLanesAndParking = drawParkingSpot(withLanes, detected, boxes)
-
-#         #display results
-#         displayFrame(withLanesAndParking)
-#         print(error)
-                
-#     video.release()
-#     cv.destroyAllWindows()
-
-# if __name__ == "__main__":
-#     main()
+@dataclass(frozen=True)
+class Observation:
+    left: Boundary | None
+    right: Boundary | None
+    target: tuple | None
+    boxes: list
+    markers: list[Marker]
+    horizon: float | None
 
 
-# we didn't need main anymore (it was just for testing)
+def observe(frame, cfg=VisionConfig(), *, allow_dark=False):
+    """Measure tape only. Confirmation and turn decisions require frame history."""
+    height, width = frame.shape[:2]
+    hsv = cv.cvtColor(frame, cv.COLOR_BGR2HSV)
+    green = cv.inRange(hsv, cfg.green_low, cfg.green_high)
+    blue = cv.inRange(hsv, cfg.blue_low, cfg.blue_high)
+    left, right = _boundaries(green, cfg)
+    # Never pair a green edge with a dark floor seam on the opposite side.
+    if allow_dark and left is None and right is None:
+        left, right = _boundaries(_dark_stripes(frame, blue), cfg, from_contrast=True)
+
+    target = _steering_target(left, right, width, height, cfg)
+    boxes = _parking_boxes(blue, right, cfg) if target is not None else []
+    markers = [Marker(x / width, (y + h - 1) / height) for x, y, w, h in boxes]
+    horizon = None
+    if target is not None and (right.slope - left.slope) * height >= width * cfg.min_divergence:
+        # Vanishing row of the parallel green lane edges, possibly off-screen.
+        horizon = (left.intercept - right.intercept) / (right.slope - left.slope) / height
+    return Observation(left, right, target, boxes, markers, horizon)
+
+
+def analyze_frame(frame, *, turn_line=TURN_LINE_FRACTION, allow_dark=False, with_overlay=True):
+    """Single-frame diagnostics only: reports raw visibility and threshold crossing."""
+    observation = observe(frame, allow_dark=allow_dark)
+    target = observation.target
+    height = frame.shape[0]
+    turn_row = min(round(height * turn_line), height - 1)
+    turn = any(y + h - 1 >= turn_row for _, y, _, h in observation.boxes)
+    guidance = (target[1], bool(observation.boxes), turn) if target is not None else None
+    label = f"Blue: {'yes' if observation.boxes else 'no'}  At line: {'yes' if turn else 'no'}"
+    overlay = draw_overlay(frame, observation, turn_line, label) if with_overlay else None
+    return guidance, overlay
+
+
+def getError(frame, returnOverlay=False, *, turn_line=TURN_LINE_FRACTION, allow_dark=True):
+    """Return (signed pixel offset, parking, turn[, overlay]) or None without a lane."""
+    result, overlay = analyze_frame(frame, turn_line=turn_line, allow_dark=allow_dark,
+                                    with_overlay=returnOverlay)
+    if returnOverlay and result is not None:
+        return (*result, overlay)
+    return result

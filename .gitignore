@@ -1,1 +1,8 @@
 /build/
+
+# Python bytecode
+__pycache__/
+*.py[cod]
+
+# Keep unannotated camera recordings local.
+/recordings/**/raw.mp4
